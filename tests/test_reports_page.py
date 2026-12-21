@@ -75,21 +75,26 @@ class ReportsPageTests(TestCase):
         self.assertEqual(status["reports"][0]["status"], "доступен")
         self.assertEqual(status["reports"][1]["status"], "ошибка чтения")
 
-    def test_reports_page_shows_data_status_block(self) -> None:
+    def test_reports_page_groups_archive_and_opens_files_only_for_selected_month(self) -> None:
         import src.app.web_server as web_server
 
         original = web_server.REPORT_STORAGE
         web_server.REPORT_STORAGE = self._fake_storage()
         try:
-            html = render_reports_html()
+            with patch.object(web_server, 'hourly_files', return_value=[]):
+                html = render_reports_html()
+                month = render_reports_html(month='2026-06')
         finally:
             web_server.REPORT_STORAGE = original
 
-        self.assertIn("Используется в расчете", html)
+        self.assertIn("Периоды в архиве", html)
         self.assertIn("Продажи: 1 файл", html)
         self.assertIn("Списания: 1 файл", html)
-        self.assertIn("Продажи участвуют в расчете", html)
-        self.assertIn("Продажи июнь.xlsx", html)
+        self.assertIn("2026 · 2 файлов", html)
+        self.assertIn("Июнь 2026", html)
+        self.assertNotIn("Продажи июнь.xlsx", html)
+        self.assertIn("Продажи июнь.xlsx", month)
+        self.assertIn('/reports/files/' + 'a' * 32, month)
 
     def test_data_status_api_returns_json(self) -> None:
         import src.app.web_server as web_server
