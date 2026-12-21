@@ -22,4 +22,5 @@ def load_candidates(fallback: list) -> list[dict]:
     return [{'sku': getattr(item, 'sku', ''), 'name': item.name, 'category': item.group,
              'key': product_key(item.name), 'active': item.enabled,
              'own_production': item.own_production,
+             'added_to_menu': getattr(item, 'added_to_menu', False),
              'test_priority': previous.get(str(getattr(item, 'sku', '')).strip(), {}).get('test_priority', 100)} for item in fallback]

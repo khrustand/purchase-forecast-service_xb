@@ -149,7 +149,7 @@ http://localhost:8000/reports
 | `WEATHER_CACHE_TTL_MINUTES` | Интервал обновления прогноза | `180` | нет | `180` |
 | `WEATHER_USER_AGENT` | Идентификатор приложения для MET Norway | имя приложения и URL репозитория | да | идентификатор проекта |
 | `STORAGE_BACKEND` | Где хранить загруженные отчеты | `local` или `supabase` | нет | `local` |
-| `SUPABASE_URL` | URL проекта Supabase | `https://bzwnnccqlbmlxigyrmhy.supabase.co` | для облачного режима | нет |
+| `SUPABASE_URL` | URL проекта Supabase | `https://your-project-id.supabase.co` | для облачного режима | нет |
 | `SUPABASE_ANON_KEY` | Publishable key Supabase | `sb_publishable_...` | для облачного режима | нет |
 | `SUPABASE_SERVICE_ROLE_KEY` | Secret key Supabase для backend | `sb_secret_...` | для облачного режима | нет |
 | `SUPABASE_STORAGE_BUCKET` | Bucket для XLSX-файлов | `uploads` | для облачного режима | `uploads` |
@@ -288,7 +288,7 @@ python -m src.app.web_server
 
 ## Windows-приложение
 
-Текущая версия: **0.5.10**. Доступны шесть заказов по датам, сверка объема со
+Текущая версия: **0.5.15**. Доступны шесть заказов по датам, сверка объема со
 спросом по группам, ежедневный план «Кулинария ТТ», печатный Excel и месячный
 бюджет списаний. Установщик обновляет существующее
 приложение; настройки подключения в AppData сохраняются. Перед сборкой
@@ -333,8 +333,11 @@ dist\PurchaseForecastServiceSetup.exe
 
 | Папка | Что перенести |
 | --- | --- |
-| `%APPDATA%\purchase-forecast-service` | `.env` с настройками подключения и входа, `loss-plans.json` с планами выручки, `menu-prices.json` с актуальными ценами |
+| `%APPDATA%\purchase-forecast-service` | `.env` с настройками подключения и входа, `loss-plans.json` с планами выручки, `menu-prices.json` с актуальными ценами, `mors-orders.json` с заказами морсов по датам, если он есть |
 | `%LOCALAPPDATA%\PurchaseForecastService` | `menu-uploads` с меню, `supplemental-reports` с локальными чеками и подробными актами, `assortment-candidates.json` с приоритетами тестовых блюд, `data/menu/menu-state.json` с исключениями и типами позиций, если он есть |
+
+Для продолжения тестов и ротации перенесите `assortment-plan.json`
+из `%APPDATA%\purchase-forecast-service`, если он есть.
 
 Продажи и другие облачные отчеты загрузятся из того же Supabase. Если папка
 настроек на новом ноутбуке отсутствует, создайте ее перед копированием.

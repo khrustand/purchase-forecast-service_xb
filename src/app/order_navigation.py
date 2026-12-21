@@ -23,6 +23,6 @@ def render_order_date_tabs(dates: list[str], selected: str, service: int, reserv
         query = urlencode({'start': value, 'days': 14, 'service': service, 'reserve_cost': reserve_cost})
         current = ' aria-current="page"' if active else ''
         links.append(f'<a class="order-date-tab{" active" if active else ""}" '
-                     f'href="/?{escape(query, quote=True)}"{current}>'
+                     f'href="/culinary?{escape(query, quote=True)}"{current}>'
                      f'{weekdays[day.weekday()]}, {day:%d.%m.%Y}</a>')
     return '<nav class="order-date-tabs" aria-label="Даты заказов">' + ''.join(links) + '</nav>'

@@ -32,10 +32,12 @@ class WasteLine:
     quantity: Decimal
     cost: Decimal
     account: str
+    category: str | None = None
 
     @property
     def staff(self) -> bool:
-        return 'сотрудник' in self.account.casefold() or 'персонал' in self.account.casefold()
+        account = self.account.casefold()
+        return ('сотрудник' in account or 'персонал' in account) and 'по вине' not in account
 
 
 def is_receipts(rows: list[list[str | None]]) -> bool:
@@ -82,6 +84,7 @@ def waste_lines(rows: list[list[str | None]]) -> list[WasteLine]:
     account = next((str(r[0]).partition(':')[2].strip() for r in rows[:8] if r and str(r[0]).startswith('На счет:')), '')
     index = next(i for i,r in enumerate(rows[:20]) if 'Код товара' in r and 'Количество, в ед. изм.' in r)
     headers = rows[index]
+    category_index = headers.index('Категория iiko') if 'Категория iiko' in headers else None
     result = []
     for row in rows[index + 1:]:
         if len(row) <= headers.index('Себестоимость всего, р.') or not row[1] or not str(row[1]).isdigit():
@@ -89,5 +92,6 @@ def waste_lines(rows: list[list[str | None]]) -> list[WasteLine]:
         result.append(WasteLine(day, document, str(row[1]), str(row[headers.index('Товар')]),
                       str(row[headers.index('Тип тары')] or ''),
                       decimal_value(row[headers.index('Количество, в ед. изм.')]),
-                      decimal_value(row[headers.index('Себестоимость всего, р.')]), account))
+                      decimal_value(row[headers.index('Себестоимость всего, р.')]), account,
+                      str(row[category_index] or '') if category_index is not None and category_index < len(row) else None))
     return result

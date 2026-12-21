@@ -24,6 +24,22 @@ class MenuCatalogTests(TestCase):
                 result = build_menu_catalog(root)
         self.assertEqual([row.sku for row in result], ['new'])
 
+    def test_menu_additions_use_previous_snapshot_by_sku(self):
+        from unittest.mock import patch
+        from src.domain.menu_catalog import build_menu_catalog
+        import os
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for i, name in enumerate(('previous.xlsx', 'latest.xlsx')):
+                (root / name).touch()
+                os.utime(root / name, (1000 + i, 1000 + i))
+            previous = [['Артикул', 'Товар'], ['10', 'Суп прошлое имя']]
+            latest = [['Артикул', 'Товар'], ['10', 'Суп новое имя'], ['20', 'Салат']]
+            with patch('src.domain.menu_catalog.read_culinary_order_sheet',
+                       side_effect=lambda path: previous if path.name == 'previous.xlsx' else latest):
+                result = build_menu_catalog(root)
+        self.assertEqual({row.sku for row in result if row.added_to_menu}, {'20'})
+
     def test_extracts_order_items_without_treating_star_as_own_production(self) -> None:
         from src.domain.menu_catalog import extract_order_menu_items
 

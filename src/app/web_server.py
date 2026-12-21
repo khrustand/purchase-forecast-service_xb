@@ -18,10 +18,15 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from src.app.cli import load_purchase_items
-from src.app.analytics_views import render_loss_kpi, render_matrix, render_traffic
+from src.app.analytics_views import render_early_review, render_loss_kpi, render_matrix, render_order_tests, render_traffic
+from src.app.iiko_sync import IikoSync
 from src.app.category_orders import check_category_reserves, render_category_reserves
-from src.app.loss_planning import monthly_loss_plan, render_monthly_loss_plan
-from src.infrastructure.loss_plans import loss_plan_path, save_loss_plan
+from src.app.loss_planning import build_monthly_overview, monthly_loss_plan, render_monthly_loss_plan
+from src.app.monthly_position_view import build_position_workspace, render_overview_tabs, render_position_workspace
+from src.app.closing_sales_view import closing_sales, render_closing_workspace
+from src.app.navigation import DIRECTIONS, TITLES, render_navigation
+from src.app.reports_archive import hourly_files, render_report_archive
+from src.infrastructure.loss_plans import loss_plan_path, save_loss_plan, save_revenue_revision
 from src.app.demand_views import model_details, number, render_demand_method
 from src.app.order_exports import OrderExportStore, prepare_order_download
 from src.app.order_navigation import upcoming_order_dates, render_order_date_tabs
@@ -42,11 +47,15 @@ from src.domain.menu_catalog import (
 from src.domain.planning import build_purchase_calendar, estimate_calendar_budget
 from src.domain.production import daily_production_plan
 from src.domain.demand_planning import plan_demand, recent_history, DEFAULT_SERVICE_LEVEL, DEFAULT_PROFIT_TOLERANCE
+from src.domain.display_reserve import (
+    DISPLAY_RESERVE_START, choose_display_reserve, conservative_weekend, display_reserve_dish,
+)
 from src.domain.culinary import is_culinary_category
 from scripts.analyze_culinary_strategy import (
     build_daily_menu,
     build_recommendations,
     daily_menu_summary,
+    daily_sales_period,
     extract_items,
     extract_shelf_life,
     extract_waste_counts,
@@ -74,17 +83,23 @@ from src.infrastructure.weather import load_met_norway_forecast
 from src.infrastructure.report_formats import is_detailed_waste, waste_lines, receipt_days
 from src.infrastructure.report_analytics import (
     product_key, load_receipt_series, dish_economics, read_detailed_waste,
-    monthly_loss_kpi, traffic_history, loss_group_totals,
+    monthly_loss_kpi, traffic_history, loss_group_totals, sunday_stock_evidence,
 )
 from src.infrastructure.assortment_catalog import load_candidates
+from src.infrastructure.assortment_reports import load_assortment_reports
+from src.infrastructure.assortment_store import update_assortment
 from src.infrastructure.menu_uploads import menu_upload_directory
 from src.infrastructure.menu_prices import load_menu_prices
+from src.infrastructure.mors_orders import MorsOrderLine, load_mors_order
 from src.domain.assortment import rank_profit_rows, propose_matrix
 from src.domain.order_policy import (
     DISPLAY_CAPACITY, STAFF_PORTIONS, MOSCOW, moscow_now, earliest_delivery,
     delivery_deadline,
 )
 from src.domain.traffic import traffic_adjustment, allocate_staff
+from src.domain.closing_demand import closing_adjustment, observed_shop_evening
+from src.domain.spb_calendar import calendar_effects
+from src.infrastructure.hourly_sales import load_hourly_history
 from src.domain.staff_meals import eligible_staff_demand
 
 
@@ -94,13 +109,18 @@ DEFAULT_WASTE_PATH = project_path("data/local/culinary_waste_june_july.xlsx")
 DEFAULT_SHELF_LIFE_PATH = project_path("data/local/Хранение и сроки годности, реализации.xlsx")
 BUNDLED_PREVIOUS_ORDERS_DIR = project_path("Прошлые заказы")
 DEFAULT_PREVIOUS_ORDERS_DIR = menu_upload_directory()
-DEFAULT_MENU_STATE_PATH = project_path("data/menu/menu-state.json")
+DEFAULT_MENU_STATE_PATH = menu_upload_directory().parent / "data/menu/menu-state.json"
+if not DEFAULT_MENU_STATE_PATH.exists() and project_path("data/menu/menu-state.json").exists():
+    DEFAULT_MENU_STATE_PATH = project_path("data/menu/menu-state.json")
 DEFAULT_MENU_PRICES_PATH = appdata_env_path().with_name('menu-prices.json')
+DEFAULT_MORS_ORDERS_PATH = appdata_env_path().with_name('mors-orders.json')
+DEFAULT_ASSORTMENT_PLAN_PATH = appdata_env_path().with_name('assortment-plan.json')
 DEFAULT_ORDER_CYCLE_DAYS = 2
 MAX_BATCH_FILES = 100
 MAX_BATCH_UPLOAD_MB = 250
 MAX_BATCH_UPLOAD_BYTES = MAX_BATCH_UPLOAD_MB * 1024 * 1024
 REPORT_STORAGE = create_report_storage()
+IIKO_SYNC = IikoSync(lambda: REPORT_STORAGE, lambda: load_current_menu_catalog())
 WEEKDAY_LABELS = {0: "ПН", 1: "ВТ", 2: "СР", 3: "ЧТ", 4: "ПТ", 5: "СБ", 6: "ВС"}
 
 
@@ -293,6 +313,7 @@ def build_dashboard_payload(
     service_level: float = DEFAULT_SERVICE_LEVEL,
     profit_tolerance: float = DEFAULT_PROFIT_TOLERANCE,
     loss_month: date | None = None,
+    manage_assortment: bool = False,
 ) -> dict[str, Any]:
     clock = now or moscow_now()
     clock = clock.replace(tzinfo=MOSCOW) if clock.tzinfo is None else clock.astimezone(MOSCOW)
@@ -343,7 +364,8 @@ def build_dashboard_payload(
         ],
         "culinary_strategy": build_culinary_strategy_payload(
             reference_day=delivery_start - timedelta(days=1), production_start_day=start,
-            ordering_now=clock, service_level=service_level, profit_tolerance=profit_tolerance, loss_month=loss_month),
+            ordering_now=clock, service_level=service_level, profit_tolerance=profit_tolerance, loss_month=loss_month,
+            manage_assortment=manage_assortment),
     }
 
 
@@ -360,6 +382,7 @@ def build_culinary_strategy_payload(
     service_level: float = DEFAULT_SERVICE_LEVEL,
     profit_tolerance: float = DEFAULT_PROFIT_TOLERANCE,
     loss_month: date | None = None,
+    manage_assortment: bool = False,
 ) -> dict[str, Any] | None:
     live_weather = load_met_norway_forecast()
     # Не оставляем предыдущий сетевой прогноз активным после отключения провайдера.
@@ -382,9 +405,15 @@ def build_culinary_strategy_payload(
         else start_day
     )
     scan_end_day = end_day or date(2100, 12, 31)
-    scanned_items = _merge_sales_items(
-        [extract_items(read_xlsx(path), effective_start_day, scan_end_day) for path in effective_sales_paths]
-    )
+    daily_sales_days = set()
+    sales_items = []
+    for path in effective_sales_paths:
+        rows = read_xlsx(path)
+        period = daily_sales_period(rows)
+        if period and effective_start_day <= period[0] <= scan_end_day:
+            daily_sales_days.add(period[0])
+        sales_items.append(extract_items(rows, effective_start_day, scan_end_day))
+    scanned_items = _merge_sales_items(sales_items)
     actual_end_day = end_day or _latest_sales_day(scanned_items) or scan_end_day
     menu_state = load_menu_state(DEFAULT_MENU_STATE_PATH)
     menu_catalog = apply_menu_state(_read_menu_catalog(), menu_state)
@@ -411,6 +440,7 @@ def build_culinary_strategy_payload(
     recommendations = build_recommendations(items, order_days, waste_counts, shelf_life, include_low_volume=True)
     economics = dish_economics(effective_sales_paths, effective_waste_paths,
                               date(actual_end_day.year, actual_end_day.month, 1), actual_end_day)
+    order_units = economics.pop('order_units', {})
     profit_ranks = {row['key']: index for index,row in enumerate(rank_profit_rows(economics['rows']))}
     known_economics = {row['key']: row for row in economics['rows']}
     recommendations = [row for row in recommendations if product_key(str(row['name'])) not in known_economics
@@ -432,30 +462,55 @@ def build_culinary_strategy_payload(
         {row['key']: menu_prices.by_sku[row['sku']] for row in candidates if row.get('sku') in menu_prices.by_sku}
     )
 
-    def economics_for(key: str) -> tuple[float | None, float | None, str]:
+    def economics_for(key: str) -> tuple[float | None, float | None, dict]:
         current_price = prices_by_key.get(key)
-        price, cost = _unit_economics(known_economics.get(key), current_price)
-        return price, cost, 'menu' if current_price is not None else 'sales'
+        unit = order_units.get(key)
+        if unit is None:
+            price, cost = _unit_economics(known_economics.get(key), current_price)
+            unit = {'cost': cost, 'price': price, 'price_month': None, 'cost_month': None}
+        price = current_price if current_price is not None else unit['price']
+        return price, unit['cost'], {
+            'price_source': 'menu' if current_price is not None else 'sales',
+            'price_month': unit['price_month'] if current_price is None else None,
+            'cost_month': unit['cost_month'],
+        }
 
     matrix = propose_matrix(candidates, economics['rows'], DISPLAY_CAPACITY)
-    if len(matrix['rows']) == DISPLAY_CAPACITY and economics['rows'] and menu_catalog:
+    if manage_assortment and ordering_now and menu_catalog and matrix['rows']:
+        clock = ordering_now.replace(tzinfo=MOSCOW) if ordering_now.tzinfo is None else ordering_now.astimezone(MOSCOW)
+        reports = load_assortment_reports(candidates, effective_sales_paths, effective_waste_paths, clock.date())
+        matrix = update_assortment(DEFAULT_ASSORTMENT_PLAN_PATH, matrix, candidates, economics['rows'], clock,
+                                   reports.windows, reports=reports)
+    scheduled = matrix.pop('scheduled_assortment', None)
+    apply_matrix = bool(menu_catalog and (matrix.get('managed')
+                                          or (len(matrix['rows']) == DISPLAY_CAPACITY and economics['rows'])))
+    scheduled_menu = None
+    if apply_matrix:
         historical = {product_key(str(row['name'])): row for row in build_daily_menu(
             recommendations, ranked=True, capacity=len(recommendations))}
-        selected = []
-        for candidate in matrix['rows']:
-            key = candidate['key']
-            row = historical.get(key)
-            if row is None and candidate['role'] != 'experiment':
-                continue
-            if row is None:
-                row = {'category': candidate['category'], 'name': candidate['name'], 'order_for_2_days': 3,
-                       'sales_june_july': 0, 'shelf_life_days': 2 if key.startswith(('онигири ', 'темаки ', 'блины ')) else 3,
-                       'waste_count': 0, 'waste_risk': 'нет истории: тест', 'active_days': 0,
-                       'average_per_day': 0, 'abc_class': 'новинка', 'stability': 'нет истории',
-                       'shelf_life_risk': 'контроль срока', 'menu_role': 'основная витрина',
-                       'strategy': 'Тест: 3 порции на поставку, спрос и маржа пока не подтверждены.'}
-            selected.append({**row, 'matrix_role': candidate['role'], 'is_experiment': candidate['role'] == 'experiment'})
-        daily_menu = _with_supply_types(_with_decision_explanations(selected), own_production_names)
+
+        def menu_from(selection):
+            selected = []
+            for candidate in selection['rows']:
+                key = candidate['key']
+                row = historical.get(key)
+                experiment = candidate['role'] == 'experiment'
+                if row is None and not experiment and not selection.get('managed'):
+                    continue
+                if row is None:
+                    strategy = ('Тест: 3 порции на поставку.' if experiment
+                                else 'Место закреплено. Для прогноза нужен отчёт о продажах.')
+                    row = {'category': candidate['category'], 'name': candidate['name'], 'order_for_2_days': 3 if experiment else 0,
+                           'sales_june_july': 0, 'shelf_life_days': 2 if key.startswith(('онигири ', 'темаки ', 'блины ')) else 3,
+                           'waste_count': 0, 'waste_risk': 'нет истории', 'active_days': 0,
+                           'average_per_day': 0, 'abc_class': 'новинка' if experiment else '—', 'stability': 'нет истории',
+                           'shelf_life_risk': 'контроль срока', 'menu_role': 'основная витрина', 'strategy': strategy}
+                selected.append({**row, 'matrix_role': candidate['role'], 'is_experiment': experiment})
+            return _with_supply_types(_with_decision_explanations(selected), own_production_names)
+
+        daily_menu = menu_from(matrix)
+        if scheduled:
+            scheduled_menu = menu_from(scheduled['matrix'])
     forecast_reference_day = reference_day or date.today() - timedelta(days=1)
     rain_impact = _rain_sales_impact(items, effective_start_day, actual_end_day)
     receipts, receipt_conflicts = load_receipt_series(REPORT_STORAGE.paths('receipts'))
@@ -466,6 +521,12 @@ def build_culinary_strategy_payload(
     if ordering_now is not None:
         local_clock = ordering_now.replace(tzinfo=MOSCOW) if ordering_now.tzinfo is None else ordering_now.astimezone(MOSCOW)
         forecast_as_of = min(production_start, local_clock.date() + timedelta(days=1 if local_clock.hour >= 18 else 0))
+    closed_before = min(forecast_as_of, local_clock.date()) if ordering_now is not None else forecast_as_of
+    calendar = calendar_effects(checks, closed_before)
+
+    def forecast_traffic(history, day):
+        return traffic_adjustment(checks, history, day, forecast_as_of, calendar=calendar)
+
     production_horizon = max(14, (production_start - forecast_as_of).days + 14)
     production_items = [
         {'key': product_key(item.name), 'name': item.name, 'category': item.group}
@@ -492,10 +553,13 @@ def build_culinary_strategy_payload(
     staff_balance: dict[str, float] = {}
     production_keys = {p['key'] for p in production_items}
     supplier_menu = [row for row in daily_menu if product_key(str(row['name'])) not in production_keys]
+    supplier_schedule = ((date.fromisoformat(scheduled['delivery']),
+                          [row for row in scheduled_menu if product_key(str(row['name'])) not in production_keys])
+                         if scheduled_menu is not None else None)
     for entry in production:
         day = date.fromisoformat(entry['date'])
         demand = {}
-        for row in supplier_menu:
+        for row in _menu_on_date(day, supplier_menu, supplier_schedule):
             key = product_key(str(row['name']))
             if row.get('is_experiment'):
                 demand[key] = 0
@@ -512,14 +576,14 @@ def build_culinary_strategy_payload(
         staff_plan[entry['date']] = allocate_staff(eligible_staff_demand(demand), STAFF_PORTIONS, staff_balance)
         for row in entry['rows']:
             history = recent_history(production_history.get(row['key'], {}), forecast_as_of)
-            adjustment = traffic_adjustment(checks, history, day, forecast_as_of)
+            adjustment = forecast_traffic(history, day)
             row['receipt_factor'] = adjustment['factor']
             row['staff_quantity'] = staff_plan[entry['date']].get(row['key'], 0)
-            price, cost, price_source = economics_for(row['key'])
+            price, cost, unit_sources = economics_for(row['key'])
             model = plan_demand(history, [day], forecast_as_of, [row['staff_quantity']],
                                 [row['weather_factor'] * adjustment['factor']], price, cost, service_level,
                                 profit_tolerance=profit_tolerance)
-            model['price_source'] = price_source
+            model.update(unit_sources, calendar=[dict(date=str(day), **adjustment)])
             row.update(model=model, quantity=model['quantity'], guest_quantity=model['guest_quantity'],
                        need=model['quantity'], batch_size=1, batch_extra=0)
         entry['total'] = sum(row['quantity'] or 0 for row in entry['rows'])
@@ -528,61 +592,116 @@ def build_culinary_strategy_payload(
         entry['weather'] = str(WEATHER_BY_DATE.get(day, {}).get('summary', 'нет прогноза; погодная поправка не применяется'))
 
     future = _future_orders(items, supplier_menu, waste_by_date, forecast_reference_day, 4,
-                            float(rain_impact['applied_factor']), checks)
+                            float(rain_impact['applied_factor']), checks, supplier_schedule)
+    closed_days = {
+        d for d in daily_sales_days
+        if closed_before - timedelta(days=56) <= d < closed_before and d in checks
+    }
+    # И ежедневная загрузка, и восстановление архива сохраняют CSV после
+    # успешной выгрузки продаж, чеков и всех актов за день.
+    hourly = load_hourly_history(IIKO_SYNC.hourly_path, closed_days)
+    hourly = {d: records for d, records in hourly.items() if observed_shop_evening(records)}
+    weekend = any(conservative_weekend(date.fromisoformat(period['start'])) for period in future)
+    waste_lines = read_detailed_waste(effective_waste_paths) if hourly or weekend else []
+    waste_dates: dict[str, set[date]] = {}
+    for line in waste_lines:
+        if line.day in hourly and not line.staff and (line.quantity > 0 or line.cost > 0):
+            waste_dates.setdefault(product_key(line.name), set()).add(line.day)
+    weekend_history = production_history.copy()
+    if weekend:
+        stock_days = sunday_stock_evidence(daily_sales_days, waste_lines)
+        for key, days in stock_days.items():
+            if key in production_history and key not in production_keys:
+                # Полный отчёт о продажах и акт по этому блюду подтверждают наблюдение.
+                weekend_history[key] = {**dict.fromkeys(days, 0), **production_history[key]}
     rain_factor = float(rain_impact['applied_factor'])
 
     def group_factors(category, days, history):
         return [_weather_factor(category, [day], rain_factor)
-                * traffic_adjustment(checks, history, day, forecast_as_of)['factor'] for day in days]
+                * forecast_traffic(history, day)['factor'] for day in days]
 
     for period in future:
-        def plan_supplier_row(row, guest_limit=None):
+        delivery = date.fromisoformat(period['start'])
+        period_history = weekend_history if conservative_weekend(delivery) else production_history
+        reserve_dishes = {}
+
+        def plan_supplier_row(row, guest_limit=None, *, display_extra=0):
             key = product_key(str(row['name']))
             usable = min(period['days'], int(row['shelf_life_days']))
             days = [date.fromisoformat(d['date']) for d in row['daily_forecast'][:usable]]
-            history = recent_history(production_history.get(key, {}), forecast_as_of)
+            history = recent_history(period_history.get(key, {}), forecast_as_of)
             staff = [staff_plan.get(str(day), {}).get(key, 0) for day in days]
             factors, adjustments = [], []
             for day in days:
-                adjustment = traffic_adjustment(checks, history, day, forecast_as_of)
-                adjustments.append(adjustment['factor'])
+                adjustment = forecast_traffic(history, day)
+                adjustments.append(dict(date=str(day), **adjustment))
                 factors.append(_weather_factor(str(row['category']), [day], float(rain_impact['applied_factor'])) * adjustment['factor'])
-            price, cost, price_source = economics_for(key)
-            model = plan_demand(history, days, forecast_as_of, staff, factors, price, cost,
+            price, cost, unit_sources = economics_for(key)
+            evidence = (closing_adjustment(history, hourly, key, days, waste_dates.get(key, ()))
+                        if hourly and not row.get('is_experiment') and price and cost and price > cost else [])
+            adjusted_history = {**history, **{day: history[day] + 1 for day in evidence}} if evidence else history
+            model = plan_demand(adjusted_history, days, forecast_as_of, staff, factors, price, cost,
                                 service_level, trial_quantity=3 if row.get('is_experiment') else None,
-                                profit_tolerance=profit_tolerance, guest_limit=guest_limit)
-            model['price_source'] = price_source
+                                profit_tolerance=profit_tolerance, guest_limit=guest_limit, display_extra=display_extra)
+            model.update(unit_sources, closing_evidence=[str(day) for day in evidence], calendar=adjustments)
+            if evidence:
+                baseline = plan_demand(history, days, forecast_as_of, staff, factors, price, cost, service_level,
+                                       profit_tolerance=profit_tolerance, guest_limit=guest_limit,
+                                       display_extra=display_extra)
+                model['closing_plan_delta'] = model['quantity'] - baseline['quantity']
             row['model'] = model
             for index, entry in enumerate(row['daily_forecast']):
                 planned = model['daily'][index] if index < len(model['daily']) else {'quantity':0, 'guest_quantity':0, 'staff_quantity':0}
-                entry.update(planned, receipt_factor=adjustments[index] if index < usable else 1)
+                entry.update(planned, receipt_factor=adjustments[index]['factor'] if index < usable else 1)
             row['staff_quantity'] = sum(d['staff_quantity'] for d in row['daily_forecast'])
             row['forecast_quantity'] = sum(d['quantity'] for d in row['daily_forecast'])
             row['quantity_unknown'] = model['quantity'] is None
-            row['display_extra'] = 0
+            row['display_extra'] = display_extra
             row['remaining_is_expiry_risk'] = usable >= int(row['shelf_life_days'])
+            if (delivery >= DISPLAY_RESERVE_START and not display_extra
+                    and int(row['shelf_life_days']) >= max(3, period['days'])
+                    and row.get('supply_type') != 'own_production'
+                    and model['economic_quantity'] is not None):
+                dish = display_reserve_dish(key, adjusted_history, days, forecast_as_of, factors,
+                                            model['guest_quantity'], price, cost)
+                if dish is not None:
+                    reserve_dishes[key] = dish
+
         for row in period['rows']:
             plan_supplier_row(row)
         period['category_reserves'] = check_category_reserves(
-            period['rows'], production_history,
+            period['rows'], period_history,
             [date.fromisoformat(day['date']) for day in period['daily_totals']],
             forecast_as_of, service_level, group_factors, plan_supplier_row,
         )
-        period['deadline'] = delivery_deadline(date.fromisoformat(period['start'])).isoformat()
+        if delivery >= DISPLAY_RESERVE_START:
+            quantities, reserve = choose_display_reserve(list(reserve_dishes.values()), delivery)
+            period['display_reserve'] = reserve
+            for row in period['rows']:
+                extra = quantities.get(product_key(row['name']), 0)
+                if extra:
+                    plan_supplier_row(row, row['model']['guest_quantity'], display_extra=extra)
+        period['deadline'] = delivery_deadline(delivery).isoformat()
         period['display_extra'] = sum(row['display_extra'] for row in period['rows'])
         period['supplier_quantity'] = sum(row['forecast_quantity'] for row in period['rows'])
         period['production_quantity'] = sum(d['total'] for d in production if period['start'] <= d['date'] <= period['end'])
         period['total_quantity'] = period['supplier_quantity'] + period['production_quantity']
         period['staff_quantity'] = sum(sum(staff_plan.get(d['date'], {}).values()) for d in period['daily_totals'])
         for day in period['daily_totals']:
+            adjustment = forecast_traffic(checks, date.fromisoformat(day['date']))
+            day.update(calendar_label=adjustment['calendar_label'], calendar_factor=adjustment['calendar_factor'])
             day['quantity'] = sum(next(d['quantity'] for d in row['daily_forecast'] if d['date'] == day['date']) for row in period['rows'])
             day['quantity'] += sum(p['total'] for p in production if p['date'] == day['date'])
 
-    traffic_forecast = [dict(date=entry['date'], **traffic_adjustment(
-        checks, {day for item in items for day in item.by_date},
-        date.fromisoformat(entry['date']), forecast_as_of))
+    traffic_forecast = [dict(date=entry['date'], **forecast_traffic(
+        {day for item in items for day in item.by_date}, date.fromisoformat(entry['date'])))
         for period in future for entry in period['daily_totals']]
 
+    visible_matrix = matrix
+    visible_menu = daily_menu
+    if scheduled_menu is not None and future[0]['start'] >= scheduled['delivery']:
+        visible_matrix = scheduled['matrix']
+        visible_menu = scheduled_menu
     return {
         'monthly_loss_plan': monthly_loss_plan(loss_month, effective_sales_paths, effective_waste_paths, receipts)
             if loss_month else None,
@@ -599,7 +718,8 @@ def build_culinary_strategy_payload(
         'loss_kpi': monthly_loss_kpi(economics, receipts, loss_group_totals(
             effective_sales_paths, effective_waste_paths,
             date(actual_end_day.year, actual_end_day.month, 1), actual_end_day)),
-        'matrix_proposal': {**matrix, 'applied_to_order': len(daily_menu) == DISPLAY_CAPACITY and bool(economics['rows'])},
+        'matrix_proposal': {**visible_matrix, 'applied_to_order': apply_matrix},
+        'test_review': matrix.get('test_review'),
         'menu_source': _menu_source_info(menu_catalog, known_economics),
         'traffic_history': traffic_history(receipts, actual_end_day),
         'traffic_forecast': traffic_forecast,
@@ -621,10 +741,10 @@ def build_culinary_strategy_payload(
             "own_production": sum(1 for item in menu_catalog if item.own_production),
         },
         "menu_coverage": menu_coverage,
-        "total_quantity": sum(int(item["order_for_2_days"]) for item in daily_menu),
-        "summary": daily_menu_summary(daily_menu),
-        "category_totals": _category_totals(daily_menu),
-        "role_groups": _group_menu_by_role(daily_menu),
+        "total_quantity": sum(int(item["order_for_2_days"]) for item in visible_menu),
+        "summary": daily_menu_summary(visible_menu),
+        "category_totals": _category_totals(visible_menu),
+        "role_groups": _group_menu_by_role(visible_menu),
         "retrospective_orders": _retrospective_orders(items, daily_menu, reference_day=forecast_reference_day),
         "future_orders": future,
         "rain_sales_impact": rain_impact,
@@ -965,6 +1085,10 @@ def _retrospective_period(
     }
 
 
+def _menu_on_date(day: date, menu: list[dict], scheduled: tuple[date, list[dict]] | None) -> list[dict]:
+    return scheduled[1] if scheduled and day >= scheduled[0] else menu
+
+
 def _future_orders(
     sales_items: list[Any],
     menu_items: list[dict[str, object]],
@@ -973,6 +1097,7 @@ def _future_orders(
     count: int,
     rain_traffic_factor: float = 0.88,
     checks: dict[date, int] | None = None,
+    scheduled_menu: tuple[date, list[dict]] | None = None,
 ) -> list[dict[str, object]]:
     starts = []
     cursor = reference_day + timedelta(days=1)
@@ -984,7 +1109,7 @@ def _future_orders(
         _future_period(
             start,
             3 if start.weekday() == 4 else 2,
-            menu_items,
+            _menu_on_date(start, menu_items, scheduled_menu),
             sales_items,
             waste_by_date,
             rain_traffic_factor,
@@ -1701,10 +1826,12 @@ def _render_daily_totals(days: list[dict[str, object]]) -> str:
         quantity = f"{day['quantity']} шт." if day['quantity'] is not None else 'Нет данных'
         missing = day.get('missing', 0)
         coverage = f"<small>Неполный итог: без {missing} поз.</small>" if missing else ''
+        label = day.get('calendar_label')
+        calendar = f"<small>{escape(label)} · ×{day['calendar_factor']:g}</small>" if label else ''
         cards.append(
             f"<div class='daily-card'><span>{escape(str(day['weekday']))}, {escape(str(day['date']))}</span>"
             f"<strong>{quantity}</strong>{coverage}<small>{escape(str(day['weather']))}</small>"
-            f"<small>{_daily_weather_effect(day)}</small></div>"
+            f"<small>{_daily_weather_effect(day)}</small>{calendar}</div>"
         )
     return "".join(cards)
 
@@ -1974,7 +2101,30 @@ def _render_operational_row(item: dict[str, object]) -> str:
     )
 
 
-def render_orders_workspace(strategy: dict[str, Any] | None, export_url: str = '') -> str:
+def render_mors_order(items: tuple[MorsOrderLine, ...]) -> str:
+    if not items:
+        return ''
+    rows = ''.join(
+        f'<tr><td>{escape(item.sku)}</td><th scope="row">{escape(item.name)}</th>'
+        f'<td class="number">{item.pack_size}</td><td class="number">{item.packs}</td>'
+        f'<td class="number total-cell">{item.bottles}</td><td class="number">{item.shelf_life_days}</td></tr>'
+        for item in items
+    )
+    return f'''
+      <section class="calculation-box" aria-labelledby="mors-order-title">
+        <h3 id="mors-order-title">Морсы</h3>
+        <div class="table-wrap">
+          <table class="order-table">
+            <thead><tr><th>Артикул</th><th>Позиция</th><th>Штук в упаковке</th><th>Упаковок к заказу</th><th>Бутылок к заказу</th><th>Срок годности, суток</th></tr></thead>
+            <tbody>{rows}</tbody>
+          </table>
+        </div>
+      </section>
+    '''
+
+
+def render_orders_workspace(strategy: dict[str, Any] | None, export_url: str = '', *,
+                            mors: tuple[MorsOrderLine, ...] = (), mors_unavailable: bool = False) -> str:
     if strategy is None:
         return "<section class='workspace'><h2>Ближайший заказ</h2><div class='signal-box'>Загрузите отчет продаж, чтобы построить прогноз.</div></section>"
 
@@ -2009,12 +2159,30 @@ def render_orders_workspace(strategy: dict[str, Any] | None, export_url: str = '
     alert_html = "".join(f"<span class='alert-chip'>{escape(alert)}</span>" for alert in alerts) or "<span class='ok-chip'>Критичных предупреждений нет</span>"
     updated = strategy["weather_updated_at"] or "нет данных"
 
+    export_suffix = ' + морсы' if mors else ''
+    mors_export_note = ' Морсы вынесены на отдельный лист.' if mors else ''
     export_html = (
-        f'<div class="order-export"><a href="{escape(export_url, quote=True)}" download>Скачать Excel: кулинария + ТТ</a>'
-        '<p class="muted">Поставка с общим количеством по блюдам и отдельный план ТТ по дням. '
+        f'<div class="order-export"><a href="{escape(export_url, quote=True)}" download>Скачать Excel: кулинария + ТТ{export_suffix}</a>'
+        f'<p class="muted">Поставка с общим количеством по блюдам и отдельный план ТТ по дням.{mors_export_note} '
         'Каждый лист настроен на печать на одной странице А4.</p></div>'
         if export_url else ''
     )
+    reserve = current.get('display_reserve')
+    reserve_html = ''
+    if reserve and reserve['quantity']:
+        reserve_html = (
+            f'<p class="muted"><strong>Резерв витрины +{reserve["quantity"]} порц.</strong> '
+            f'К концу периода ожидается примерно на {number(reserve["remaining_extra"])} порц. '
+            f'и {number(reserve["available_extra"])} блюда в наличии больше. '
+            f'Изменение ожидаемой прибыли за период {reserve["profit_change"]:+.0f} ₽.</p>'
+        )
+    elif reserve:
+        reserve_html = '<p class="muted"><strong>Резерв витрины</strong> · дополнительные порции не заложены.</p>'
+    if reserve and reserve['quantity'] < reserve['minimum']:
+        reserve_html += (
+            f'<p class="signal-box">Для резерва в {reserve["minimum"]} порций пока недостаточно блюд '
+            'с подтверждёнными данными.</p>'
+        )
     return f"""
     <section class="workspace order-focus">
       <div class="workspace-head">
@@ -2025,10 +2193,14 @@ def render_orders_workspace(strategy: dict[str, Any] | None, export_url: str = '
         </div>
       </div>
       <div class="daily-strip">{_render_daily_totals(supplier_days)}</div>
+      {render_early_review(strategy.get('matrix_proposal', {}).get('early_review'), delivery=current['start'])}
+      {reserve_html}
       {export_html}
       <div class="table-wrap">
         <table class="order-table"><thead><tr><th>Позиция</th>{day_headings}<th>Итого</th><th>Цена продажи<br>порции, ₽</th><th>Стоимость всех<br>порций, ₽</th><th>Маржа порции<br>₽ / %</th><th>Маржа плана<br>₽ / %</th><th>Статус</th><th></th></tr></thead><tbody>{rows}</tbody>{totals}</table>
       </div>
+      {render_mors_order(mors)}
+      {'<p class="signal-box">Не удалось прочитать заказ морсов. Проверьте файл mors-orders.json.</p>' if mors_unavailable else ''}
       <p class="muted">Итоги относятся к поставке; ТТ показана отдельно. Цены за порцию и проценты не суммируются. Неполные денежные итоги помечены. Формулы и роль блюда в меню — в «Подробнее».</p>
       <p>Заказ до <strong>{escape(str(current.get('deadline', ''))).replace('T', ' ')}</strong> (Москва).
       Поставка утром до открытия. Правило: на послезавтра до 18:00 МСК, только Пн/Ср/Пт.</p>
@@ -2043,6 +2215,24 @@ def render_orders_workspace(strategy: dict[str, Any] | None, export_url: str = '
 
 
 def _render_order_calculation_block(strategy: dict[str, Any], current: dict[str, Any]) -> str:
+    reserve = current.get('display_reserve')
+    reserve_rule = ''
+    if reserve:
+        reserve_range = (f'от {reserve["minimum"]} до {reserve["maximum"]}'
+                         if reserve['minimum'] else f'до {reserve["maximum"]}')
+        weekend_rule = (
+            'В пятницу для каждого блюда модель должна прогнозировать продажу хотя бы половины добавленных порций. '
+            'Ноль продаж в воскресенье учитывается при наличии суточного отчёта и акта «Списание ретрит» по блюду. '
+            if reserve.get('weekend_sell_through_minimum') else ''
+        )
+        reserve_rule = (
+            '<li><strong>Резерв витрины.</strong> После сверки базового спроса по группам '
+            f'сравниваются варианты {reserve_range} дополнительных порций. {weekend_rule}В расчёт входят блюда '
+            'с известной себестоимостью, сроком от трёх дней и продажами в сопоставимых окнах. '
+            'Сравниваем изменение прибыли и вероятность сохранить по одной порции разных блюд к концу периода. '
+            f'Ориентир для ещё одного блюда в наличии — медианная цена порции {number(reserve["value_per_dish"], 0)} ₽. '
+            'Резерв показан в плане последнего дня и входит в общую поставку.</li>'
+        )
     return f"""
       <section class="calculation-box">
         <h3>Как рассчитан заказ</h3>
@@ -2052,7 +2242,9 @@ def _render_order_calculation_block(strategy: dict[str, Any], current: dict[str,
           <li><strong>Меню:</strong> в расчет попадают включенные позиции меню; отключенные позиции исключаются вручную.</li>
           <li><strong>Тип:</strong> поставка и собственное производство задаются в «Меню»; подтвержденные 5 блюд ТТ считаются отдельно от 32 мест поставки.</li>
           <li><strong>Корректировки:</strong> срок годности ограничивает окно спроса, чеки и погода применяются один раз. Частота прошлых списаний не вычитается из спроса: риск остатка оценивается отдельно, известные потери влияют на выбор блюд.</li>
+          <li><strong>Календарь и вечерние продажи.</strong> Праздники, переносы и школьные каникулы СПб учитываются в прогнозе чеков. Для блюд с повторяемым ранним окончанием продаж и подтверждёнными вечерними покупками в сопоставимые дни добавляется одна порция к оценке спроса в каждом таком наблюдении. Объём заказа по-прежнему определяется с учётом срока годности, себестоимости и резерва.</li>
           <li><strong>Итог:</strong> экономический объем с резервом к желаемому наличию, ограниченным допустимой ценой потерь, плюс порции питания, отнесенные к поставке. Партии и минимальные объемы для обычных блюд не применяются. Расчет показывает потребность; фактический доступный остаток здесь не вычитается.</li>
+          {reserve_rule}
         </ol>
       </section>
     """
@@ -2076,6 +2268,8 @@ def _render_operational_row(item: dict[str, object]) -> str:
 
 def _render_item_details(item: dict[str, object], supply_label: str) -> str:
     previous_sales = item["previous_period_sales"] if item["previous_period_sales"] is not None else "нет данных"
+    display_extra = item.get('display_extra', 0)
+    display_detail = f'<dt>Резерв витрины</dt><dd>+{display_extra} шт.</dd>' if display_extra else ''
     daily_rows = "".join(
         f"<li>{escape(str(day['weekday']))} {escape(str(day['date']))}: <strong>{day['quantity']} шт.</strong>, коэффициент погоды x{day.get('weather_factor', item.get('weather_factor', 1))}</li>"
         for day in item["daily_forecast"]
@@ -2087,6 +2281,7 @@ def _render_item_details(item: dict[str, object], supply_label: str) -> str:
         <dl>
           <dt>Категория</dt><dd>{escape(str(item['category']))}</dd>
           <dt>Итог к заказу</dt><dd>{item['forecast_quantity']} шт.</dd>
+          {display_detail}
           <dt>Продажи за весь период</dt><dd>{item.get('sales_june_july', 0)} шт.</dd>
           <dt>Средний спрос</dt><dd>{item.get('average_per_day', 0)} шт./день</dd>
           <dt>Продажи прошлого окна</dt><dd>{previous_sales}</dd>
@@ -2124,7 +2319,7 @@ def render_production_workspace(strategy: dict[str, Any] | None) -> str:
         rows.append(f"<tr><td><strong>{escape(item['name'])}</strong><br>{escape(item['category'])}</td>{''.join(cells)}</tr>")
     totals = ''.join(f"<td><strong>{day['total']}</strong><br><small>без истории: {day['missing_history']}</small></td>" for day in days)
     weather = ''.join(f"<td><small>{escape(day['weather'])}</small></td>" for day in days)
-    return f'''<section class="workspace"><h2>Кулинария ТТ</h2>
+    return f'''<section class="workspace"><h2>План производства на неделю</h2>
     <form method="get" action="/production"><input type="hidden" name="service" value="{round(strategy.get('demand_model', {}).get('service_level', DEFAULT_SERVICE_LEVEL) * 100)}"><input type="hidden" name="reserve_cost" value="{round(strategy.get('demand_model', {}).get('profit_tolerance', DEFAULT_PROFIT_TOLERANCE) * 100)}"><label>Начало плана <input type="date" name="start" value="{days[0]['date']}" required></label> <button type="submit">Рассчитать неделю</button></form>
     <p>Ежедневный план на 7 дней. Собственные позиции меню и подтвержденные блюда ТТ: каши, омлет с ветчиной, запеканка, сырники. Готовить на текущий день, остаток на завтра не переносить. Без квот поставщика.</p>
     <p class="muted">Весь указанный выпуск готовится к открытию, без условной второй партии. Техническая кратность сейчас не ограничивает расчет: здесь потребность по спросу, прибыли и риску нехватки. Сырники указаны в отчетных порциях «2 шт.», количество изделий вдвое больше. Отсутствующие дни не считаются нулевыми. Питание включено один раз. План на весь день: не готовьте его повторно сверх уже выпущенного.</p>
@@ -2138,7 +2333,7 @@ def render_staff_and_economics(strategy: dict[str, Any] | None, view: str) -> st
                   'В план включено 5 порций сотрудникам в день, суммарно по поставке и ТТ.')
     block = f'''<section class="calculation-box"><h3>Питание сотрудников и динамика спроса</h3>
     <p>{staff_note} Питание отсутствует в реализации и списывается отдельными актами, поэтому добавляется к гостевому спросу. Выбор блюд оценивается по структуре продаж и может отличаться от факта.</p>
-    <p>Загружены чеки за {strategy.get('receipt_days', 0)} дней. Учитываются недавние одинаковые дни недели и аналог будущего дня год назад с поправкой на текущую динамику. Ограничение ×0,7…1,3. Конфликтов дат: {strategy.get('receipt_conflicts', 0)}. <a href="/analytics#traffic">История прошлого года и расчет потока</a>. Питание не входит в целевые списания 2%.</p></section>'''
+    <p>Загружены чеки за {strategy.get('receipt_days', 0)} дней. Учитываются недавние одинаковые дни недели и аналог будущего дня год назад с поправкой на текущую динамику. Ограничение ×0,7…1,3. Конфликтов дат: {strategy.get('receipt_conflicts', 0)}. <a href="/overview#traffic">История прошлого года и расчет потока</a>. Питание не входит в целевые списания 2%.</p></section>'''
     source = strategy.get('menu_source', {})
     missing = source.get('without_november_sales', [])
     listing = ''.join(f"<li>{escape(str(row['sku']))} — {escape(row['name'])}</li>" for row in missing)
@@ -2146,18 +2341,50 @@ def render_staff_and_economics(strategy: dict[str, Any] | None, view: str) -> st
     <p>{escape(source.get('filename', ''))}: доступных блюд {source.get('available', 0)}; в матрице до 32, ТТ отдельно.
     {escape(source.get('notice', ''))}</p><details><summary>Нет ноябрьских продаж: {len(missing)} блюд</summary><ul>{listing}</ul></details></section>''' + block
     if view != 'analytics':
-        return render_demand_method(strategy, view) + block + render_loss_kpi(strategy.get('loss_kpi', {}))
+        return f'<details class="calculation-box"><summary>Методика прогноза и источники</summary>{render_demand_method(strategy, view)}{block}</details>'
     economics = strategy.get('economics', {})
     rows = ''.join(f"<tr><td>{escape(r['name'])}</td><td>{r['sold']:g}</td><td>{r['revenue']:.2f}</td><td>{r['gross_profit']:.2f}</td><td>{r['waste_quantity']:g}</td><td>{r['waste_cost']:.2f}</td><td>{r['staff_cost']:.2f}</td><td>{r['profit_after_known_costs']:.2f}</td><td>{r['margin_after_known_costs'] if r['margin_after_known_costs'] is not None else '—'}</td></tr>" for r in economics.get('rows', []))
-    loss_plan = strategy.get('monthly_loss_plan')
-    return ((render_monthly_loss_plan(loss_plan) if loss_plan else '')
-            + render_demand_method(strategy, view) + block + render_loss_kpi(strategy.get('loss_kpi', {}))
-            + render_matrix(strategy.get('matrix_proposal', {}))
-            + render_traffic(strategy.get('traffic_history', {}), strategy.get('traffic_forecast', []))
+    return (block + render_matrix(strategy.get('matrix_proposal', {}))
             + _render_menu_coverage_block(strategy.get('menu_coverage', {}))) + f'''<section><h2>Прибыль по каждому блюду после известных списаний</h2>
     <p>{economics.get('start', '')}—{economics.get('end', '')}. Продажи: {economics.get('sales_days', 0)} дней; подробные акты: {economics.get('detailed_waste_days', 0)} дней.</p>
     <p>{escape(economics.get('notice', ''))} Ноль в колонке акта означает отсутствие найденной строки, а не подтвержденное отсутствие потерь. Себестоимость проданного уже вычтена в валовой прибыли и второй раз не вычитается. Питание вычитается по известным отдельным актам; плановые 5 порций не заменяют фактическую стоимость.</p>
     <div class="table-wrap"><table><thead><tr><th>Блюдо</th><th>Продано</th><th>Выручка, ₽</th><th>Валовая прибыль, ₽</th><th>Списано порций</th><th>Потери, ₽</th><th>Питание, ₽</th><th>После известных затрат, ₽</th><th>Маржа, %</th></tr></thead><tbody>{rows}</tbody></table></div></section>'''
+
+
+def render_home_workspace(strategy: dict[str, Any] | None) -> str:
+    if not strategy:
+        return '<section><h2>Данные для прогноза</h2><p>Загрузите продажи в разделе <a href="/reports">«Отчёты и настройки»</a>.</p></section>'
+    order = strategy['future_orders'][0]
+    delivery = date.fromisoformat(order['start'])
+    deadline = datetime.fromisoformat(order['deadline'])
+    quantity = order['supplier_quantity']
+    missing = sum(bool(row.get('quantity_unknown')) for row in order['rows'])
+    estimate = f'<p class="muted">У {missing} поз. пока нет расчёта количества.</p>' if missing else ''
+    sales_end = date.fromisoformat(strategy['period'].split('..')[-1])
+    unavailable = strategy.get('unavailable_reports', [])
+    notice = f'<p class="signal-box">Недоступных отчётов — {len(unavailable)}. <a href="/reports">Проверить архив</a></p>' if unavailable else ''
+    return f'''<div class="home-grid">
+    <section><h2>Ближайшая поставка</h2><strong class="home-figure">{delivery:%d.%m.%Y}</strong>
+    <p>Заказать до {deadline:%d.%m в %H:%M} МСК · {quantity} порций с расчётом</p>{estimate}
+    <a class="home-button" href="/culinary?start={delivery}">Открыть заказ</a></section>
+    <section><h2>Данные для расчёта</h2><strong class="home-figure">{sales_end:%d.%m.%Y}</strong>
+    <p>Последняя дата продаж в расчёте</p><p><a href="/reports">Загрузка iiko и архив Excel</a></p></section>
+    </div>{notice}<div class="home-grid home-links">
+    <section><h2>План производства</h2><p>Количество по блюдам и дням</p><a href="/production">Кулинария ТТ</a></section>
+    <section><h2>Текущий ассортимент</h2><p>Оценки блюд и даты замен</p><a href="/trials">Тесты и ротация</a></section>
+    <section><h2>Показатели пекарни</h2><p>Списания, бюджет и поток гостей</p><a href="/overview">Общая аналитика</a></section>
+    </div>'''
+
+
+def render_overview_workspace(strategy: dict[str, Any] | None) -> str:
+    if not strategy:
+        return '<section><p>Загрузите продажи, списания и чеки в <a href="/reports">разделе отчётов</a>.</p></section>'
+    plan = strategy.get('monthly_loss_plan')
+    missing = strategy.get('unavailable_reports')
+    notice = '<p class="signal-box">Часть отчётов недоступна. Суммы могут быть неполными.</p>' if missing else ''
+    return (render_overview_tabs('summary', plan['month'] if plan else '') + notice
+            + (render_monthly_loss_plan(plan) if plan else render_loss_kpi(strategy.get('loss_kpi', {})))
+            + render_traffic(strategy.get('traffic_history', {}), strategy.get('traffic_forecast', [])))
 
 
 def render_weather_status(strategy: dict[str, Any] | None) -> str:
@@ -2178,9 +2405,11 @@ def render_weather_status(strategy: dict[str, Any] | None) -> str:
     <p>Дождь меняет поток покупателей; температура и осадки дополнительно корректируют категории. Коэффициент ×1 означает отсутствие изменения, ×0,9 — снижение на 10%. Если прогноза на дату нет, применяется ×1. Для заказа точный коэффициент позиции указан в «Подробнее», для «Кулинарии ТТ» — в каждой ячейке.</p></section>'''
 
 
-def render_dashboard_html(payload: dict[str, Any], view: str = "orders", export_url: str = '') -> str:
-    events = payload["events"][:14]
-    budget = payload["budget"]
+def render_dashboard_html(payload: dict[str, Any], view: str = "orders", export_url: str = '', *,
+                          mors: tuple[MorsOrderLine, ...] = (), mors_unavailable: bool = False,
+                          legacy_analytics: bool = False) -> str:
+    events = payload.get("events", [])[:14]
+    budget = payload.get("budget", {})
     max_budget = max([*budget.values(), 1])
     service_percent = round(payload.get('culinary_strategy', {}).get('demand_model', {}).get('service_level', DEFAULT_SERVICE_LEVEL) * 100) if payload.get('culinary_strategy') else 85
     reserve_percent = round(payload.get('culinary_strategy', {}).get('demand_model', {}).get('profit_tolerance', DEFAULT_PROFIT_TOLERANCE) * 100) if payload.get('culinary_strategy') else 5
@@ -2213,25 +2442,55 @@ def render_dashboard_html(payload: dict[str, Any], view: str = "orders", export_
         """
         for event in events
     )
-    forecast_logic = "\n".join(f"<li>{item}</li>" for item in payload["forecast_logic"])
-    next_data = "\n".join(f"<li>{item}</li>" for item in payload["next_data"])
-    demand_factors = payload["demand_factors"]
-    culinary_strategy = (
-        render_culinary_strategy_html(payload.get("culinary_strategy"))
-        if view == "analytics"
-        else (render_production_workspace(payload.get("culinary_strategy")) if view == 'production'
-              else render_orders_workspace(payload.get("culinary_strategy"), export_url=export_url))
-    )
-    weather_section = render_weather_status(payload.get('culinary_strategy'))
-    culinary_strategy += render_staff_and_economics(payload.get('culinary_strategy'), view)
-    culinary_strategy = culinary_strategy + weather_section if view == 'orders' else weather_section + culinary_strategy
+    forecast_logic = "\n".join(f"<li>{item}</li>" for item in payload.get("forecast_logic", []))
+    next_data = "\n".join(f"<li>{item}</li>" for item in payload.get("next_data", []))
+    demand_factors = payload.get("demand_factors", dict(status='', summary='', effect=''))
+    strategy = payload.get('culinary_strategy')
+    title = TITLES[view]
+    subtitle = {
+        'home': 'Заказы и производство пекарни',
+        'trials': 'Сравнение блюд, решения и сроки проверки',
+        'orders': 'Поставки готовых блюд',
+    }.get(view, '')
+    if view == 'home':
+        culinary_strategy = render_home_workspace(strategy)
+    elif view == 'overview':
+        culinary_strategy = render_overview_workspace(strategy)
+    elif view == 'position':
+        culinary_strategy = render_position_workspace(strategy)
+    elif view == 'closing':
+        culinary_strategy = render_closing_workspace(payload['closing_day'], payload['closing_products'],
+                                                       payload.get('closing_error', ''))
+    elif '/' + view in DIRECTIONS:
+        culinary_strategy = ('<section><h2>Планирование заказов</h2>'
+                             '<p>Расчёт заказов для этого направления ещё не подключён.</p>'
+                             '<a href="/overview">Списания и выручка по направлениям →</a></section>')
+    elif view == 'trials':
+        culinary_strategy = render_order_tests((strategy or {}).get('test_review'))
+        if (strategy or {}).get('unavailable_reports'):
+            culinary_strategy = '<p class="signal-box">Часть отчётов недоступна. Сравнение неполное.</p>' + culinary_strategy
+    else:
+        if view == 'analytics':
+            culinary_strategy = render_culinary_strategy_html(strategy)
+        elif view == 'production':
+            culinary_strategy = render_production_workspace(strategy)
+        else:
+            culinary_strategy = render_orders_workspace(strategy, export_url=export_url, mors=mors,
+                                                        mors_unavailable=mors_unavailable)
+        if view == 'analytics' and legacy_analytics:
+            culinary_strategy = render_overview_workspace(strategy) + culinary_strategy
+        culinary_strategy += render_staff_and_economics(strategy, view)
+        if view in ('orders', 'production'):
+            culinary_strategy += render_weather_status(strategy)
+    navigation = render_navigation(view, service=service_percent, reserve=reserve_percent,
+                                   order_date=selected_order if view == 'orders' else None)
 
     return f"""<!doctype html>
 <html lang="ru">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Заказы кулинарии</title>
+  <title>{title}</title>
   <style>
     :root {{
       --bg: #f6f2ec;
@@ -2337,7 +2596,26 @@ def render_dashboard_html(payload: dict[str, Any], view: str = "orders", export_
       line-height: 1.45;
     }}
     .workspace {{ margin-top: 16px; }}
+    .home-grid {{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; margin:18px 0; }}
+    .home-grid section {{ padding:22px; }}
+    .home-links {{ grid-template-columns:repeat(3,minmax(0,1fr)); }}
+    .home-figure {{ font-size:clamp(23px,3vw,34px); color:var(--green); }}
+    .home-button {{ display:inline-block; padding:9px 14px; border-radius:8px; background:var(--green); color:white; text-decoration:none; }}
+    .home-grid a:focus-visible {{ outline:2px solid var(--green); outline-offset:3px; }}
+    @media (max-width:680px) {{ .home-grid, .home-links {{ grid-template-columns:1fr; }} }}
     .legacy-dashboard {{ display: none; }}
+    .trial-workspace {{ display:grid; grid-template-columns:minmax(0,1fr); gap:14px; margin-top:20px; line-height:1.45; }}
+    .trial-heading {{ display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; justify-content:space-between; }}
+    .trial-heading h2 {{ margin:0; }}
+    .trial-workspace section {{ min-width:0; padding:20px; }}
+    .trial-workspace summary {{ color:var(--green); font-weight:650; cursor:pointer; }}
+    .trial-workspace p, .trial-workspace li, .trial-heading span {{ font-size:14px; }}
+    .trial-workspace .trial-decision {{ padding:9px 12px; background:var(--panel-soft); border-left:3px solid var(--green); }}
+    .trial-workspace .comparison :is(td,th):nth-child(n+3) {{ text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }}
+    .trial-workspace .comparison th:first-child {{ min-width:176px; color:var(--ink); }}
+    .trial-workspace .tested {{ background:#eef5fb; font-weight:650; }}
+    .trial-workspace details {{ margin:4px 0; }}
+    .trial-workspace #trial-history details {{ margin-top:16px; }}
     .eyebrow {{ display: block; color: var(--green); font-size: 12px; font-weight: 800; text-transform: uppercase; letter-spacing: .08em; margin-bottom: 5px; }}
     .order-focus {{ padding: 22px; }}
     .order-focus h2 {{ font-size: 25px; margin-bottom: 5px; }}
@@ -2574,13 +2852,12 @@ def render_dashboard_html(payload: dict[str, Any], view: str = "orders", export_
 </head>
 <body>
   <main>
+    {navigation}
     <header>
       <div>
-        <h1>Заказы кулинарии</h1>
-        <div class="muted">Обеды, салаты, роллы и горячие блюда на ближайшие периоды</div>
-        <nav><a class="{'active' if view == 'orders' else ''}" href="/?service={service_percent}&reserve_cost={reserve_percent}">Заказы</a><a class="{'active' if view == 'production' else ''}" href="/production?start={selected_order if view == 'orders' else payload['start_day']}&amp;service={service_percent}&amp;reserve_cost={reserve_percent}">Кулинария ТТ</a><a class="{'active' if view == 'analytics' else ''}" href="/analytics?service={service_percent}&reserve_cost={reserve_percent}">Аналитика</a><a href="/menu">Меню</a><a href="/reports">Отчёты</a><a href="/settings">Настройки</a></nav>
+        <h1>{title}</h1>
+        {f'<div class="muted">{subtitle}</div>' if subtitle else ''}
       </div>
-      <div><a href="/reports">Ежемесячные отчеты</a><div class="muted">{payload["start_day"]} · {payload["horizon_days"]} дней</div></div>
     </header>
 
     {order_date_tabs}
@@ -2589,9 +2866,9 @@ def render_dashboard_html(payload: dict[str, Any], view: str = "orders", export_
 
     <div class="legacy-dashboard">
     <div class="metrics">
-      <div class="metric"><span>Сумма заказов</span><strong>{_format_money(payload["budget_total"])} ₽</strong></div>
-      <div class="metric"><span>Цикл заказа</span><strong>{payload["order_cycle_days"]} дня</strong></div>
-      <div class="metric"><span>Позиций в плане</span><strong>{len(payload["events"])}</strong></div>
+      <div class="metric"><span>Сумма заказов</span><strong>{_format_money(payload.get("budget_total", 0))} ₽</strong></div>
+      <div class="metric"><span>Цикл заказа</span><strong>{payload.get("order_cycle_days", 0)} дня</strong></div>
+      <div class="metric"><span>Позиций в плане</span><strong>{len(events)}</strong></div>
     </div>
 
     <div class="grid">
@@ -2718,14 +2995,26 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(content)
             return
-        if parsed.path == "/":
+        if parsed.path == "/" and not parse_qs(parsed.query).keys() & {'start', 'days', 'service', 'reserve_cost'}:
+            self._send_html(render_dashboard_html(_payload_from_query(''), view='home'))
+            return
+        if parsed.path in ("/", "/culinary"):
             payload = _payload_from_query(parsed.query)
             strategy = payload.get('culinary_strategy')
             export_url = ''
+            mors = ()
+            mors_unavailable = False
             if strategy:
-                token = self.server.order_exports.add(prepare_order_download(strategy))
+                delivery_day = strategy['future_orders'][0]['start']
+                try:
+                    mors = load_mors_order(DEFAULT_MORS_ORDERS_PATH, delivery_day)
+                except (OSError, ValueError, TypeError):
+                    logging.getLogger(__name__).warning('mors_order_unavailable date=%s', delivery_day)
+                    mors_unavailable = True
+                token = self.server.order_exports.add(prepare_order_download(strategy, mors))
                 export_url = f'/orders/export.xlsx?snapshot={token}'
-            self._send_html(render_dashboard_html(payload, export_url=export_url))
+            self._send_html(render_dashboard_html(payload, export_url=export_url, mors=mors,
+                                                  mors_unavailable=mors_unavailable))
             return
         if parsed.path == '/orders/export.xlsx':
             token = parse_qs(parsed.query).get('snapshot', [''])[0]
@@ -2748,7 +3037,33 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/data-status":
             self._send_json(build_data_status())
             return
-        if parsed.path == "/analytics":
+        if parsed.path == '/overview/closing':
+            params = parse_qs(parsed.query)
+            yesterday = moscow_now().date() - timedelta(days=1)
+            try:
+                day = date.fromisoformat(params.get('day', [str(yesterday)])[0])
+            except ValueError:
+                self._send_error_page(HTTPStatus.BAD_REQUEST, 'Укажите дату в формате ГГГГ-ММ-ДД.')
+                return
+            products = []
+            notice = ''
+            try:
+                path = IIKO_SYNC.hourly_path(day)
+                if path.is_file():
+                    products = closing_sales(REPORT_STORAGE, path, day)
+                    if not products:
+                        notice = 'Для пяти групп не удалось сопоставить почасовые продажи с суточным отчётом.'
+                else:
+                    notice = 'Почасовой файл за эту дату ещё не загружен.'
+            except (OSError, ValueError, KeyError, ArithmeticError):
+                notice = 'Не удалось прочитать отчёты за выбранную дату.'
+            self._send_html(render_dashboard_html({'closing_day': day, 'closing_products': products,
+                                                   'closing_error': notice}, view='closing'))
+            return
+        if parsed.path in DIRECTIONS:
+            self._send_html(render_dashboard_html({}, view=parsed.path[1:]))
+            return
+        if parsed.path in ("/analytics", "/overview", "/overview/plan"):
             params = parse_qs(parsed.query)
             default_month = max(moscow_now().date().replace(day=1), date(2026, 12, 1))
             try:
@@ -2756,10 +3071,25 @@ class DashboardHandler(BaseHTTPRequestHandler):
             except ValueError:
                 self._send_error_page(HTTPStatus.BAD_REQUEST, 'Укажите месяц в формате ГГГГ-ММ.')
                 return
-            self._send_html(render_dashboard_html(_payload_from_query(parsed.query, loss_month=month), view="analytics"))
+            if parsed.path == '/overview/plan':
+                position = build_position_workspace(REPORT_STORAGE, month, moscow_now(), IIKO_SYNC.state())
+                self._send_html(render_dashboard_html(position, view='position'))
+                return
+            is_legacy = parsed.path == '/analytics'
+            overview = build_monthly_overview(REPORT_STORAGE, month, moscow_now())
+            if is_legacy:
+                payload = _payload_from_query(parsed.query)
+                if payload['culinary_strategy']:
+                    payload['culinary_strategy'].update(overview['culinary_strategy'])
+                self._send_html(render_dashboard_html(payload, view='analytics', legacy_analytics=True))
+            else:
+                self._send_html(render_dashboard_html(overview, view='overview'))
             return
-        if parsed.path == '/production':
-            self._send_html(render_dashboard_html(_payload_from_query(parsed.query), view='production'))
+        if parsed.path == '/culinary/analytics':
+            self._send_html(render_dashboard_html(_payload_from_query(parsed.query), view='analytics'))
+            return
+        if parsed.path in ('/production', '/trials'):
+            self._send_html(render_dashboard_html(_payload_from_query(parsed.query), view=parsed.path[1:]))
             return
         if parsed.path == "/menu":
             params = parse_qs(parsed.query)
@@ -2776,10 +3106,30 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/reports":
             params = parse_qs(parsed.query)
-            self._send_html(render_reports_html(params.get("message", [""])[0], params.get("error", [""])[0]))
+            raw_page = params.get("page", ["1"])[0]
+            page = int(raw_page) if raw_page.isascii() and raw_page.isdecimal() and len(raw_page) <= 6 else 1
+            self._send_html(render_reports_html(params.get("message", [""])[0], params.get("error", [""])[0],
+                                                month=params.get("month", [""])[0], page=page))
             return
         if parsed.path.startswith("/reports/files/"):
             self._send_report_file(parsed.path.rsplit("/", 1)[-1])
+            return
+        if parsed.path.startswith("/reports/iiko/hourly/"):
+            raw_day = parsed.path.rsplit("/", 1)[-1]
+            try:
+                day = date.fromisoformat(raw_day)
+                path = IIKO_SYNC.hourly_path(day)
+                content = path.read_bytes()
+            except (ValueError, OSError):
+                self._send_error_page(HTTPStatus.NOT_FOUND, 'Почасовой отчёт за эту дату ещё не загружен')
+                return
+            self.send_response(HTTPStatus.OK)
+            self.send_header('Content-Type', 'text/csv; charset=utf-8')
+            self.send_header('Content-Disposition', f'attachment; filename="{path.name}"')
+            self.send_header('Content-Length', str(len(content)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(content)
             return
         self._send_error_page(HTTPStatus.NOT_FOUND, "Страница не найдена")
 
@@ -2798,6 +3148,34 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         if not self._authorize():
             return
+        if parsed.path == "/reports/iiko":
+            if self.headers.get('Sec-Fetch-Site') == 'cross-site':
+                self._send_error_page(HTTPStatus.FORBIDDEN, 'Откройте форму в разделе «Отчёты».')
+                return
+            try:
+                day = date.fromisoformat(self._read_form_urlencoded().get('day', ''))
+                if day >= moscow_now().date():
+                    raise ValueError()
+            except ValueError:
+                self._redirect('/reports?error=' + _url_quote('Выберите дату закрытого дня'))
+                return
+            message = 'Проверка iiko началась. Через несколько секунд обновите страницу.'
+            if not IIKO_SYNC.start(day):
+                message = 'Загрузка уже идёт или доступ к iiko не настроен.'
+            self._redirect('/reports?message=' + _url_quote(message))
+            return
+        if parsed.path == '/analytics/loss-forecast':
+            if self.headers.get('Sec-Fetch-Site') == 'cross-site':
+                self._send_error_page(HTTPStatus.FORBIDDEN, 'Откройте форму в разделе «Общая аналитика».')
+                return
+            fields = self._read_form_urlencoded()
+            try:
+                save_revenue_revision(loss_plan_path(), fields.get('month', ''), fields.get('revenue', ''))
+            except ValueError as error:
+                self._send_error_page(HTTPStatus.BAD_REQUEST, str(error))
+                return
+            self._redirect(f"/overview/plan?loss_month={_url_quote(fields['month'])}")
+            return
         if parsed.path == "/analytics/loss-plan":
             if self.headers.get('Sec-Fetch-Site') == 'cross-site':
                 self._send_error_page(HTTPStatus.FORBIDDEN, 'Откройте форму в разделе «Аналитика».')
@@ -2808,7 +3186,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             except ValueError as error:
                 self._send_error_page(HTTPStatus.BAD_REQUEST, str(error))
                 return
-            self._redirect(f"/analytics?loss_month={_url_quote(fields['month'])}#loss-plan")
+            page = '/overview/plan' if fields.get('view') == 'position' else '/overview'
+            self._redirect(f"{page}?loss_month={_url_quote(fields['month'])}")
             return
         if parsed.path == "/menu/toggle":
             fields = self._read_form_urlencoded()
@@ -3087,7 +3466,7 @@ section{{background:white;border-radius:14px;padding:22px;margin:18px 0;box-shad
 th,td{{padding:10px;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}}button{{font:inherit;padding:8px 10px;border:0;border-radius:8px;cursor:pointer}}
 .primary{{background:#176b55;color:white}}.secondary{{background:#eceff1;color:#17202a}}.muted{{color:#607069}}.ok{{color:#176b55}}a{{color:#176b55}}
 .disabled{{color:#7a7f86;background:#fafafa}}.number{{text-align:right;font-variant-numeric:tabular-nums}}
-</style></head><body><main><p><a href="/">← Заказы</a> · <a href="/production">Кулинария ТТ</a> · <a href="/analytics">Аналитика</a> · <a href="/reports">Отчёты</a></p>
+</style></head><body><main><p><a href="/">← Заказы</a> · <a href="/production">Кулинария ТТ</a> · <a href="/trials">Тесты и ротация</a> · <a href="/analytics">Аналитика</a> · <a href="/reports">Отчёты</a></p>
 <h1>Управление меню</h1>{notice}
 <section><p class="muted">Источник меню: лист «Кулинария» из папки «Прошлые заказы». В расчет заказов попадают только включенные позиции.</p>
 <p><strong>{enabled_count}</strong> включено из <strong>{len(items)}</strong> позиций.</p></section>
@@ -3116,30 +3495,39 @@ def _render_menu_row(item: Any) -> str:
 </tr>"""
 
 
-def render_reports_html(message: str = "", error: str = "") -> str:
-    rows = "".join(
-        f"<tr><td>{escape(ALLOWED_REPORT_TYPES[item.report_type])}</td>"
-        f"<td>{escape(item.period_start)} — {escape(item.period_end)}</td>"
-        f"<td>{escape(item.original_name)}</td><td>{item.size / 1024:.1f} КБ</td>"
-        f"<td><a href='/reports/files/{item.id}'>Скачать</a></td></tr>"
-        for item in REPORT_STORAGE.list()
-    ) or "<tr><td colspan='5'>Загруженных отчетов пока нет.</td></tr>"
+def render_reports_html(message: str = "", error: str = "", *, month="", page=1) -> str:
+    reports = REPORT_STORAGE.list()
+    hourly = list(hourly_files(IIKO_SYNC.hourly_path(date(2026, 1, 1)).parent))
+    archive = render_report_archive(reports, hourly, month, page)
     notice = f"<p class='ok'>{escape(message)}</p>" if message else ""
     failure = f"<p class='error'>{escape(error)}</p>" if error else ""
-    storage_info = f"<p class='muted'>Хранилище: {escape(REPORT_STORAGE.storage_label())}. Чеки и подробные акты хранятся на этом компьютере (AppData), пока не настроена миграция облачной базы.</p>"
-    notice = storage_info + notice + render_data_status_block(build_data_status())
+    coverage = []
+    for kind, label in ALLOWED_REPORT_TYPES.items():
+        files = [item for item in reports if item.report_type == kind]
+        period = ''
+        if files:
+            start = date.fromisoformat(min(item.period_start for item in files))
+            end = date.fromisoformat(max(item.period_end for item in files))
+            period = f' · {start:%d.%m.%Y} — {end:%d.%m.%Y}'
+        coverage.append(f'<li>{escape(label)}: {_count_label(len(files))}{period}</li>')
+    status = (f'<section><h2>Периоды в архиве</h2><p class="muted">Границы дат по реестру файлов. '
+              f'Хранилище: {escape(REPORT_STORAGE.storage_label())}.</p><ul>{"".join(coverage)}</ul></section>')
     return f"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Ежемесячные отчеты</title><style>
+<title>Отчёты</title><style>
 body{{font-family:Arial,sans-serif;background:#f5f6f8;color:#17202a;margin:0}}main{{max-width:1100px;margin:30px auto;padding:0 20px}}
 section{{background:white;border-radius:14px;padding:22px;margin:18px 0;box-shadow:0 4px 18px #00000010}}label{{display:block;margin:12px 0 5px}}
 input,select,button{{font:inherit;padding:10px}}button{{background:#176b55;color:white;border:0;border-radius:8px;cursor:pointer}}table{{width:100%;border-collapse:collapse}}th,td{{padding:10px;border-bottom:1px solid #ddd;text-align:left}}.ok{{color:#176b55}}.error{{color:#b42318}}.muted{{color:#607069}}a{{color:#176b55}}
-</style></head><body><main><p><a href="/">← К прогнозу</a></p><h1>Ежемесячная отчетность</h1>
-{notice}{failure}<section><h2>Загрузить файл</h2><form method="post" action="/reports/upload" enctype="multipart/form-data">
+#archive details{{border-top:1px solid #e2e7e4;padding:12px 0}}#archive summary{{cursor:pointer;font-weight:650}}
+.archive-months{{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:7px;list-style:none;padding:0}}
+.archive-months a[aria-current]{{font-weight:700}}.archive-table{{overflow-x:auto}}
+.archive-pages{{display:flex;align-items:center;gap:16px;margin-top:12px}}
+</style></head><body><main>{render_navigation('reports')}<h1>Отчёты</h1>
+{notice}{failure}{IIKO_SYNC.render()}<section><h2>Загрузить файл</h2><form method="post" action="/reports/upload" enctype="multipart/form-data">
 <label for="report_type">Тип отчета</label><select id="report_type" name="report_type"><option value="sales">Продажи</option><option value="waste">Списания</option><option value="receipts">Чеки / поток гостей</option></select>
 <label for="file">Файл XLSX</label><input id="file" name="file" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" multiple required>
 <p><button type="submit">Загрузить отчеты</button></p></form><p>До {MAX_BATCH_FILES} файлов за один раз, не более {MAX_BATCH_UPLOAD_MB} МБ суммарно и 10 МБ на файл. Можно выбрать ежедневные отчеты сразу за месяц. Каждый файл проверяется отдельно; ошибки не отменяют успешно загруженные файлы. Период определяется по датам внутри книги.</p></section>
-<section><h2>Архив файлов</h2><table><thead><tr><th>Тип</th><th>Период</th><th>Файл</th><th>Размер</th><th></th></tr></thead><tbody>{rows}</tbody></table></section>
+{archive}{status}
 </main></body></html>"""
 
 
@@ -3205,7 +3593,7 @@ def render_settings_html() -> str:
 <title>Настройки прогноза</title><style>
 body{font-family:Inter,Segoe UI,Arial,sans-serif;background:#f6f2ec;color:#20231f;margin:0}main{max-width:820px;margin:30px auto;padding:0 20px}
 section{background:white;border:1px solid #ded8ce;border-radius:10px;padding:22px;margin:18px 0}dt{font-weight:700;margin-top:14px}dd{margin:4px 0;color:#687069}a{color:#365f4c}
-</style></head><body><main><p><a href="/">← Заказы</a> · <a href="/production">Кулинария ТТ</a> · <a href="/analytics">Аналитика</a> · <a href="/reports">Отчёты</a></p>
+</style></head><body><main>""" + render_navigation("settings") + """
 <h1>Настройки</h1><section><h2>Текущая конфигурация</h2><dl>
 <dt>Город</dt><dd>Санкт-Петербург, 59.9343 / 30.3351</dd>
 <dt>Погода</dt><dd>MET Norway, обновление раз в 180 минут</dd>
@@ -3229,7 +3617,7 @@ section{{background:white;border-radius:14px;padding:22px;margin:18px 0;box-shad
 th,td{{padding:10px;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}}button{{font:inherit;padding:8px 10px;border:0;border-radius:8px;cursor:pointer}}
 input{{font:inherit;padding:10px}}.primary{{background:#176b55;color:white}}.secondary{{background:#eceff1;color:#17202a}}.muted{{color:#607069}}.ok{{color:#176b55}}.error{{color:#b42318}}a{{color:#176b55}}
 .disabled{{color:#7a7f86;background:#fafafa}}.number{{text-align:right;font-variant-numeric:tabular-nums}}
-</style></head><body><main><p><a href="/">← Заказы</a> · <a href="/production">Кулинария ТТ</a> · <a href="/analytics">Аналитика</a> · <a href="/reports">Отчёты</a></p>
+</style></head><body><main><p><a href="/">← Заказы</a> · <a href="/production">Кулинария ТТ</a> · <a href="/trials">Тесты и ротация</a> · <a href="/analytics">Аналитика</a> · <a href="/reports">Отчёты</a></p>
 <h1>Управление меню</h1>{notice}{failure}
 <section><h2>Добавить данные</h2><form method="post" action="/menu/upload" enctype="multipart/form-data">
 <label for="file">XLSX-файл заказа в производство</label>
@@ -3313,7 +3701,7 @@ section{{background:white;border-radius:14px;padding:22px;margin:18px 0;box-shad
 th,td{{padding:10px;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}}button{{font:inherit;padding:8px 10px;border:0;border-radius:8px;cursor:pointer}}
 input{{font:inherit;padding:10px}}.primary{{background:#176b55;color:white}}.secondary{{background:#eceff1;color:#17202a}}.muted{{color:#607069}}.ok{{color:#176b55}}.error{{color:#b42318}}a{{color:#176b55}}
 .disabled{{color:#7a7f86;background:#fafafa}}.badge{{display:inline-block;padding:4px 7px;border-radius:999px;background:#e7efe9;color:#176b55;font-size:12px;font-weight:700}}.number{{text-align:right;font-variant-numeric:tabular-nums}}
-</style></head><body><main><p><a href="/">← Заказы</a> · <a href="/production">Кулинария ТТ</a> · <a href="/analytics">Аналитика</a> · <a href="/reports">Отчёты</a></p>
+</style></head><body><main><p><a href="/">← Заказы</a> · <a href="/production">Кулинария ТТ</a> · <a href="/trials">Тесты и ротация</a> · <a href="/analytics">Аналитика</a> · <a href="/reports">Отчёты</a></p>
 <h1>Управление меню</h1>{notice}{failure}
 <section><h2>Добавить данные</h2><form method="post" action="/menu/upload" enctype="multipart/form-data">
 <label for="file">XLSX-файл заказа в производство</label>
@@ -3385,7 +3773,7 @@ section{{background:white;border-radius:14px;padding:22px;margin:18px 0;box-shad
 th,td{{padding:10px;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}}button{{font:inherit;padding:8px 10px;border:0;border-radius:8px;cursor:pointer}}
 input{{font:inherit;padding:10px}}.primary{{background:#176b55;color:white}}.secondary{{background:#eceff1;color:#17202a}}.muted{{color:#607069}}.ok{{color:#176b55}}.error{{color:#b42318}}a{{color:#176b55}}
 .disabled{{color:#7a7f86;background:#fafafa}}.badge{{display:inline-block;padding:4px 7px;border-radius:999px;background:#e7efe9;color:#176b55;font-size:12px;font-weight:700}}.number{{text-align:right;font-variant-numeric:tabular-nums}}
-</style></head><body><main><p><a href="/">← Заказы</a> · <a href="/production">Кулинария ТТ</a> · <a href="/analytics">Аналитика</a> · <a href="/reports">Отчёты</a></p>
+</style></head><body><main><p><a href="/">← Заказы</a> · <a href="/production">Кулинария ТТ</a> · <a href="/trials">Тесты и ротация</a> · <a href="/analytics">Аналитика</a> · <a href="/reports">Отчёты</a></p>
 <h1>Управление меню</h1>{notice}{failure}
 <section><h2>Добавить данные</h2><form method="post" action="/menu/upload" enctype="multipart/form-data">
 <label for="file">XLSX-файл заказа в производство</label>
@@ -3439,7 +3827,7 @@ th,td{{padding:10px;border-bottom:1px solid #ddd;text-align:left;vertical-align:
 input{{font:inherit;padding:10px}}.primary{{background:#176b55;color:white}}.secondary{{background:#eceff1;color:#17202a}}.muted{{color:#607069}}.ok{{color:#176b55}}.error{{color:#b42318}}a{{color:#176b55}}
 .disabled{{color:#7a7f86;background:#fafafa}}.badge{{display:inline-block;padding:4px 7px;border-radius:999px;background:#e7efe9;color:#176b55;font-size:12px;font-weight:700}}.number{{text-align:right;font-variant-numeric:tabular-nums}}
 .actions{{display:flex;gap:8px;flex-wrap:wrap}}.actions form{{display:inline}}
-</style></head><body><main><p><a href="/">← Заказы</a> · <a href="/production">Кулинария ТТ</a> · <a href="/analytics">Аналитика</a> · <a href="/reports">Отчёты</a></p>
+</style></head><body><main>{render_navigation('menu')}
 <h1>Управление меню</h1>{notice}{failure}
 <section><h2>Добавить данные</h2><form method="post" action="/menu/upload" enctype="multipart/form-data">
 <label for="file">XLSX-файл заказа в производство</label>
@@ -3495,6 +3883,7 @@ def server_port() -> int:
 def run_server() -> None:
     port = server_port()
     server = DashboardServer(("0.0.0.0", port), DashboardHandler)
+    IIKO_SYNC.start_daily()
     print(json.dumps({"level": "info", "event": "server_started", "port": port}))
     server.serve_forever()
 
@@ -3508,6 +3897,7 @@ def _payload_from_query(query: str, *, loss_month: date | None = None) -> dict[s
         horizon_days=int(days_raw),
         service_level=float(params.get('service', ['85'])[0]) / 100,
         profit_tolerance=float(params.get('reserve_cost', ['5'])[0]) / 100,
+        manage_assortment=True,
         **({'loss_month': loss_month} if loss_month is not None else {}),
     )
 

@@ -5,9 +5,9 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from src.infrastructure.report_formats import receipt_days, waste_lines
+from src.infrastructure.report_formats import WasteLine, receipt_days, waste_lines
 from src.infrastructure.report_storage import MonthlyReportStorage, SupabaseReportStorage, ReportValidationError, detect_period
-from src.infrastructure.report_analytics import dish_economics, load_checks
+from src.infrastructure.report_analytics import dish_economics, load_checks, sunday_stock_evidence
 from src.domain.traffic import allocate_staff, traffic_adjustment
 
 
@@ -21,6 +21,18 @@ def waste_rows(number='101', account='Списание кулинарии'):
 
 
 class ExtendedReportTests(TestCase):
+    def test_sunday_stock_evidence_requires_a_sales_report_and_retail_waste(self):
+        sunday = date(2026, 12, 13)
+        lines = [
+            WasteLine(sunday, '1', '123', 'Суп ГОРОХОВЫЙ с беконом 0,300', 'порц',
+                      Decimal(1), Decimal('76.80'), 'Списание ретрит'),
+            WasteLine(sunday, '2', '124', 'Суп тестовый', 'порц',
+                      Decimal(1), Decimal(20), 'Питание сотрудников ретрит'),
+            WasteLine(date(2026, 12, 6), '3', '125', 'Суп грибной', 'порц',
+                      Decimal(1), Decimal(30), 'Списание ретрит'),
+        ]
+        self.assertEqual(sunday_stock_evidence({sunday}, lines), {'суп гороховый с беконом 0,3': {sunday}})
+
     def test_trial_quantity_is_three_including_friday_window(self):
         from src.app import web_server as web
         trial = {'name':'Онигири новый', 'category':'Роллы', 'order_for_2_days':3,
@@ -81,6 +93,28 @@ class ExtendedReportTests(TestCase):
         self.assertEqual(row['staff_quantity'], 2)
         self.assertEqual(row['profit_after_known_costs'], 120)
         self.assertEqual(row['margin_after_known_costs'], 30)
+
+    def test_order_cost_uses_the_last_month_with_confirmed_cost_for_each_dish(self):
+        def sales(day, rows):
+            return [['Отчет'], [f'За период: с {day} по {day}'], [],
+                    ['Категория', 'Элемент номенклатуры', '', '', 'Количество'],
+                    *[['Кулинария производство', name, '', '', quantity, '', revenue, None, profit]
+                      for name, quantity, revenue, profit in rows]]
+
+        paths = {
+            Path('november'): sales('30.11.2026', [('Шницель', '4', '1000', '520'),
+                                                   ('Суп', '2', '200', '80')]),
+            Path('december'): sales('02.12.2026', [('Суп', '3', '330', None)]),
+            Path('future'): sales('03.12.2026', [('Шницель', '1', '250', '10')]),
+        }
+        with patch('src.infrastructure.report_analytics.read_xlsx', side_effect=paths.__getitem__):
+            result = dish_economics(list(paths), [], date(2026, 12, 1), date(2026, 12, 2))
+        self.assertEqual([row['name'] for row in result['rows']], ['Суп'])
+        self.assertEqual(result['sales_days'], 1)
+        self.assertEqual(result['order_units']['шницель'],
+                         {'price': 250, 'price_month': '2026-11', 'cost': 120, 'cost_month': '2026-11'})
+        self.assertEqual(result['order_units']['суп'],
+                         {'price': 110, 'price_month': '2026-12', 'cost': 60, 'cost_month': '2026-11'})
 
     def test_staff_total_is_five_across_all_dishes(self):
         result = allocate_staff({'каша': 10, 'суп': 30, 'ролл': 10}, 5)

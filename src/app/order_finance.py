@@ -35,23 +35,31 @@ def finance_cells(item: dict) -> str:
     source = '<small>средняя по продажам</small>' if (
         values['price'] is not None and item.get('model', {}).get('price_source') == 'sales'
     ) else ''
+    trial_note = '<small>предварительно</small>' if (
+        item.get('is_experiment') and values['expected_margin'] is not None
+    ) else ''
     return (f"<td class='number order-finance'>{_retail_money(values['price'])}{source}</td>"
             f"<td class='number order-finance'>{_retail_money(values['retail_value'])}</td>"
             f"<td class='number order-finance'>{_money(values['unit_margin'])}<small>{unit_percent}</small></td>"
-            f"<td class='number order-finance'>{_money(values['expected_margin'])}<small>{plan_percent}</small></td>")
+            f"<td class='number order-finance'>{_money(values['expected_margin'])}<small>{plan_percent}</small>{trial_note}</td>")
 
 
 def finance_details(item: dict) -> str:
     values = order_financials(item)
-    source = 'прайс iiko' if item.get('model', {}).get('price_source') == 'menu' else 'средняя по продажам'
+    model = item.get('model', {})
+    source = 'прайс iiko' if model.get('price_source') == 'menu' else 'средняя по продажам'
+    if model.get('price_month'):
+        source += f" за {model['price_month']}"
+    cost_source = f" (отчёты за {escape(model['cost_month'])})" if model.get('cost_month') else ''
     return (f"<section><h3>Цена и маржа</h3><dl><dt>Цена продажи порции</dt><dd>{_retail_money(values['price'])} ₽</dd>"
-            f"<dt>Источник цены</dt><dd>{source if values['price'] is not None else 'нет данных'}</dd>"
-            f"<dt>Себестоимость порции</dt><dd>{_money(values['cost'])} ₽</dd>"
+            f"<dt>Источник цены</dt><dd>{escape(source) if values['price'] is not None else 'нет данных'}</dd>"
+            f"<dt>Себестоимость порции</dt><dd>{_money(values['cost'])} ₽{cost_source}</dd>"
             f"<dt>Все порции в розничных ценах</dt><dd>{_retail_money(values['retail_value'])} ₽</dd>"
             f"<dt>Ожидаемая выручка гостей</dt><dd>{_money(values['expected_revenue'])} ₽</dd>"
             f"<dt>Маржа плана после риска остатка и питания</dt><dd>{_money(values['expected_margin'])} ₽</dd></dl>"
             "<p>При наличии цены в прайсе используется текущая цена. Иначе показана средняя по фактическим продажам. "
-            "Себестоимость рассчитана по последнему месяцу продаж. Маржа порции = цена − себестоимость. "
+            "Себестоимость берётся из последнего месяца, в котором она подтверждена для этого блюда. "
+            "Маржа порции = цена − себестоимость. "
             "Стоимость всех порций в розничных ценах включает питание и не равна плановой выручке. "
             "Маржа плана = цена × ожидаемые продажи гостям − себестоимость × все порции, включая питание. "
             "Непроданный остаток уже учтен в стоимости всего выпуска и повторно не вычитается. "
@@ -70,7 +78,7 @@ def status_explanation(item: dict) -> str:
     return {
         'core': 'Блюдо включено в постоянную часть текущей матрицы по спросу и экономике после известных потерь. Роль не доказывает статистическую стабильность продаж.',
         'rotation': 'Блюдо включено в сменную часть текущей матрицы. Кандидат для чередования ассортимента с учетом спроса и маржи после известных потерь.',
-        'trial': 'Пробная позиция без подтвержденной истории. Тестовый объем — 3 порции на поставку. Это не утверждение о дате появления блюда в меню; риск и прибыль без данных не выдумываются.',
+        'trial': 'Позиция в тесте идёт по 3 порции на поставку. Когда накопятся продажи и есть себестоимость, программа показывает предварительную маржу плана.',
         'unknown': 'Роль в текущей матрице не определена. Нельзя автоматически считать это блюдо новинкой или позицией со стабильным спросом.',
     }[role] + ' Статус описывает роль в меню, а не коэффициент увеличения или уменьшения заказа.'
 

@@ -181,7 +181,7 @@ class WebServerTests(TestCase):
                 view="analytics",
             )
 
-        self.assertIn("Заказы кулинарии", html)
+        self.assertIn("<h1>Аналитика кулинарии</h1>", html)
         self.assertIn("Логика прогноза", html)
         self.assertIn("Обед с курицей", html)
         self.assertIn("tab-base", html)
@@ -202,7 +202,7 @@ class WebServerTests(TestCase):
         self.assertIn("Заказ до", html)
         self.assertNotIn("Следующие заказы", html)
         self.assertIn("Детали позиции", html)
-        self.assertIn('href="/analytics?service=', html)
+        self.assertIn('href="/culinary/analytics?service=', html)
         self.assertIn('class="calculation-box"', html)
         self.assertIn('class="detail-panel"', html)
         self.assertIn("<template>", html)

@@ -2,6 +2,8 @@ import base64
 from datetime import date, datetime
 from http.client import HTTPConnection
 from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import threading
 from unittest import TestCase
 from unittest.mock import patch
@@ -10,6 +12,7 @@ from zipfile import ZipFile
 
 from src.app import web_server as web
 from src.app.order_exports import OrderDownload, OrderExportStore, prepare_order_download
+from src.infrastructure.mors_orders import load_mors_order
 from src.infrastructure.order_workbook import NS, MIME_TYPE
 
 
@@ -43,6 +46,29 @@ def value(cell):
 
 
 class OrderWorkbookTests(TestCase):
+    def test_mors_is_ordered_in_packs_for_one_delivery_and_exported_separately(self):
+        strategy = sample_strategy()
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'mors-orders.json'
+            path.write_text(
+                '{"2026-11-20":[{"sku":"00030","name":"Морс & ягоды","packs":2,"pack_size":8,"shelf_life_days":5}]}',
+                encoding='utf-8',
+            )
+            mors = load_mors_order(path, strategy['future_orders'][0]['start'])
+            self.assertEqual(load_mors_order(path, '2026-11-23'), ())
+        self.assertEqual([item.bottles for item in mors], [16])
+        download = prepare_order_download(strategy, mors)
+        _, supply = sheet_cells(download.content, 1)
+        self.assertEqual(value(supply['D4']), '6')
+        _, drinks = sheet_cells(download.content, 3)
+        self.assertEqual([value(drinks[f'{column}3']) for column in 'ABCD'],
+                         ['00030', 'Морс & ягоды', '2 уп. × 8 шт.', '16'])
+        self.assertEqual(value(drinks['D4']), '16')
+        with ZipFile(BytesIO(download.content)) as archive:
+            book = ET.fromstring(archive.read('xl/workbook.xml'))
+            self.assertEqual([sheet.attrib['name'] for sheet in book.findall(f'{{{NS}}}sheets/{{{NS}}}sheet')],
+                             ['Поставка', 'Кулинария ТТ', 'Морсы'])
+
     def test_printable_layout_exact_portions_and_safe_text(self):
         download = prepare_order_download(sample_strategy())
         with ZipFile(BytesIO(download.content)) as archive:
@@ -180,3 +206,15 @@ class OrderDownloadHttpTests(TestCase):
             with self.subTest(label=label):
                 self.assertLess(end_of_table, html.index(label))
         self.assertIn('download>Скачать Excel', html)
+
+    def test_mors_appears_under_culinary_totals_on_selected_delivery(self):
+        from tests.synthetic_sales import dashboard_fixture
+        with dashboard_fixture(web):
+            payload = web.build_dashboard_payload(start_day=date(2026, 8, 4), now=datetime(2026, 8, 2, 12))
+        item = web.MorsOrderLine('00030', 'Морс <ягода>', 1, 8, 5)
+        page = web.render_dashboard_html(payload, export_url='/orders/export.xlsx?snapshot=test', mors=(item,))
+        self.assertLess(page.index('Итого к поставке'), page.index('id="mors-order-title"'))
+        self.assertLess(page.index('id="mors-order-title"'), page.index('Как рассчитан заказ'))
+        self.assertIn('Морс &lt;ягода&gt;', page)
+        self.assertIn('Скачать Excel: кулинария + ТТ + морсы', page)
+        self.assertNotIn('id="mors-order-title"', web.render_dashboard_html(payload))

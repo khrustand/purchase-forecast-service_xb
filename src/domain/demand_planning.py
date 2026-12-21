@@ -11,6 +11,7 @@ from typing import Mapping, Sequence
 DEFAULT_SERVICE_LEVEL = .85
 DEFAULT_PROFIT_TOLERANCE = .05
 HISTORY_DAYS = 56
+COMPARABLE_WINDOWS = 'сопоставимые календарные окна'
 
 
 def recent_history(history: Mapping[date, float], cutoff: date) -> dict[date, float]:
@@ -30,7 +31,7 @@ def demand_samples(history: Mapping[date, float], days: Sequence[date], cutoff: 
         if all(d in observed for d in window):
             windows.append([observed[d] for d in window])
     if len(windows) >= 3:
-        return windows[:8], 'сопоставимые календарные окна'
+        return windows[:8], COMPARABLE_WINDOWS
     # Разреженные данные не превращаем в нулевые продажи. Сборные окна не
     # позволяют утверждать, что междневная зависимость достоверно восстановлена.
     pools = []
@@ -40,6 +41,15 @@ def demand_samples(history: Mapping[date, float], days: Sequence[date], cutoff: 
         pools.append([observed[d] for d in chosen])
     count = min(len(pool) for pool in pools)
     return [[pool[i] for pool in pools] for i in range(count)], 'разреженная история: сборные окна'
+
+
+def adjusted_demand_scenarios(history: Mapping[date, float], days: Sequence[date],
+                              cutoff: date, factors: Sequence[float]) -> tuple[list[list[float]], list[float], str]:
+    samples, basis = demand_samples(history, days, cutoff)
+    samples = [[quantity * factor for quantity, factor in zip(sample, factors)] for sample in samples]
+    weights = [.85 ** index for index in range(len(samples))]
+    total_weight = sum(weights)
+    return samples, [weight / total_weight for weight in weights], basis
 
 
 def _quantile(values: list[float], weights: list[float], probability: float) -> float:
@@ -68,16 +78,16 @@ def plan_demand(history: Mapping[date, float], days: Sequence[date], cutoff: dat
                 cost: float | None = None, service_level: float = DEFAULT_SERVICE_LEVEL,
                 trial_quantity: int | None = None,
                 profit_tolerance: float = DEFAULT_PROFIT_TOLERANCE,
-                *, guest_limit: int | None = None) -> dict:
+                *, guest_limit: int | None = None, display_extra: int = 0) -> dict:
     if not 0 < service_level < 1:
         raise ValueError('Уровень защиты спроса должен быть больше 0 и меньше 100%.')
     if not 0 <= profit_tolerance <= 1:
         raise ValueError('Допустимая цена резерва должна быть от 0 до 100% результата.')
     if len(days) != len(staff) or len(days) != len(factors) or not days:
         raise ValueError('Даты, питание и коэффициенты должны иметь одинаковую ненулевую длину.')
-    if any(q < 0 for q in staff) or any(f < 0 for f in factors):
-        raise ValueError('Питание и коэффициенты не могут быть отрицательными.')
-    samples, basis = demand_samples(history, days, cutoff)
+    if any(q < 0 for q in staff) or any(f < 0 for f in factors) or display_extra < 0:
+        raise ValueError('Питание, коэффициенты и резерв витрины не могут быть отрицательными.')
+    samples, weights, basis = adjusted_demand_scenarios(history, days, cutoff, factors)
     unknown = {'quantity': None, 'guest_quantity': None, 'expected_demand': None,
                'reserve': None, 'economic_quantity': None, 'service_quantity': None,
                'expected_remaining': None, 'expected_shortage': None, 'stockout_probability': None,
@@ -88,18 +98,19 @@ def plan_demand(history: Mapping[date, float], days: Sequence[date], cutoff: dat
                'service_level': service_level, 'basis': basis, 'daily': [], 'price': price, 'cost': cost}
     if trial_quantity is not None:
         quantities = distribute_quantity(trial_quantity, [1.] * len(days))
-        return {**unknown, 'quantity': trial_quantity + sum(staff), 'guest_quantity': trial_quantity,
-                'basis': 'тестовый объем, спрос не установлен', 'daily': [
-                    {'date': str(d), 'quantity': q + e, 'guest_quantity': q, 'staff_quantity': e}
-                    for d, q, e in zip(days, quantities, staff)]}
+        unknown.update(quantity=trial_quantity + sum(staff), guest_quantity=trial_quantity,
+                       basis='тестовый объем, недостаточно наблюдений о продажах', daily=[
+                           {'date': str(d), 'quantity': q + e, 'guest_quantity': q, 'staff_quantity': e}
+                           for d, q, e in zip(days, quantities, staff)])
+        observed = recent_history(history, cutoff)
+        if len(observed) < len(days) or not any(observed.values()):
+            return unknown
     if not samples:
         return unknown
-    samples = [[q * factor for q, factor in zip(sample, factors)] for sample in samples]
-    raw_weights = [.85 ** i for i in range(len(samples))]
-    weights = [w / sum(raw_weights) for w in raw_weights]
     totals = [sum(sample) for sample in samples]
     mean = sum(q * w for q, w in zip(totals, weights))
-    priced = price is not None and cost is not None and price > 0 and 0 < cost <= price
+    has_unit_finance = price is not None and cost is not None and price > 0 and cost > 0
+    priced = has_unit_finance and cost <= price
 
     def outcomes(q: int, uplift: float = 1.) -> dict:
         remaining = sum(max(0., q - d * uplift) * w for d, w in zip(totals, weights))
@@ -108,9 +119,24 @@ def plan_demand(history: Mapping[date, float], days: Sequence[date], cutoff: dat
         risk = sum(w for d, w in zip(totals, weights) if d * uplift > q + 1e-9)
         return {'expected_remaining': remaining, 'expected_shortage': shortage,
                 'stockout_probability': risk, 'expected_guest_sales': sold,
-                'expected_profit': sold * price - (q + sum(staff)) * cost if priced else None,
-                'expected_remaining_cost': remaining * cost if priced else None,
+                'expected_profit': sold * price - (q + sum(staff)) * cost if has_unit_finance else None,
+                'expected_remaining_cost': remaining * cost if has_unit_finance else None,
                 'expected_lost_margin': shortage * (price - cost) if priced else None}
+
+    def evaluate(q: int, results: dict) -> dict:
+        return {
+            **{key: round(value, 4) if value is not None else None for key, value in results.items()},
+            'expected_demand': round(mean, 4),
+            'reserve': max(0, q - ceil(mean)),
+            'history_points': len(samples),
+            'sensitivity': [{'demand_uplift_percent': percent,
+                             **{key: round(value, 4) if value is not None else None
+                                 for key, value in outcomes(q, 1 + percent / 100).items()}}
+                            for percent in (10, 20)],
+        }
+
+    if trial_quantity is not None:
+        return {**unknown, **evaluate(trial_quantity, outcomes(trial_quantity)), 'basis': f'тестовый объем: {basis}'}
 
     # При нулевой стоимости непроданного остатка: порог p(D>Q) >= c/p.
     # Выбираем первый целый Q с максимальной ожидаемой прибылью, без
@@ -133,27 +159,25 @@ def plan_demand(history: Mapping[date, float], days: Sequence[date], cutoff: dat
     unconstrained = guest
     if economic is not None and guest_limit is not None:
         guest = max(economic, min(guest, guest_limit))
-    results = outcomes(guest)
-    daily_mean = [sum(sample[i] * w for sample, w in zip(samples, weights)) for i in range(len(days))]
+    category_reserve_removed = unconstrained - guest
+    daily_mean = [sum(sample[index] * weight for sample, weight in zip(samples, weights))
+                  for index in range(len(days))]
     allocation = distribute_quantity(guest, daily_mean)
-    return {**unknown, **{key: round(value, 4) if value is not None else None for key, value in results.items()},
-            'quantity': guest + sum(staff), 'guest_quantity': guest, 'expected_demand': round(mean, 4),
-            'reserve': max(0, guest - ceil(mean)), 'change_from_mean': guest - ceil(mean),
+    allocation[-1] += display_extra
+    guest += display_extra
+    results = outcomes(guest)
+    return {**unknown, **evaluate(guest, results),
+            'quantity': guest + sum(staff), 'guest_quantity': guest, 'change_from_mean': guest - ceil(mean),
             'economic_quantity': economic, 'service_quantity': service,
             'availability_cost': round(optimum_profit - results['expected_profit'], 2) if priced else None,
             'availability_cost_limit': round(cost_limit, 2) if priced else None,
             'limited_by_profit': unconstrained < service,
-            'category_reserve_removed': unconstrained - guest,
+            'category_reserve_removed': category_reserve_removed,
             'service_target_met': guest >= service,
             'alternatives': [{'policy': policy, 'quantity': q + sum(staff) if q is not None else None,
                               **{key: round(value, 4) if value is not None else None
                                  for key, value in outcomes(q).items()}}
                              for policy, q in [('economic', economic), ('availability', max(economic or 0, service))]
                              if q is not None],
-            'history_points': len(samples), 'basis': basis,
             'daily': [{'date': str(d), 'quantity': q + e, 'guest_quantity': q, 'staff_quantity': e,
-                       'expected_demand': round(m, 4)} for d, q, e, m in zip(days, allocation, staff, daily_mean)],
-            'sensitivity': [{'demand_uplift_percent': percent,
-                             **{key: round(value, 4) if value is not None else None
-                                for key, value in outcomes(guest, 1 + percent / 100).items()}}
-                            for percent in (10, 20)]}
+                       'expected_demand': round(m, 4)} for d, q, e, m in zip(days, allocation, staff, daily_mean)]}

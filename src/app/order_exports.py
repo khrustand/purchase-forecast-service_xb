@@ -10,6 +10,7 @@ from time import monotonic
 from typing import Any
 
 from src.domain.order_policy import MOSCOW
+from src.infrastructure.mors_orders import MorsOrderLine
 from src.infrastructure.order_workbook import OrderLine, OrderSheet, build_order_workbook
 from src.infrastructure.report_analytics import product_key
 
@@ -20,7 +21,7 @@ class OrderDownload:
     content: bytes
 
 
-def prepare_order_download(strategy: dict[str, Any]) -> OrderDownload:
+def prepare_order_download(strategy: dict[str, Any], mors: tuple[MorsOrderLine, ...] = ()) -> OrderDownload:
     current = strategy['future_orders'][0]
     dates = tuple(date.fromisoformat(day['date']) for day in current['daily_totals'])
     keys = {product_key(row['name']): str(row.get('sku') or '')
@@ -54,6 +55,11 @@ def prepare_order_download(strategy: dict[str, Any]) -> OrderDownload:
         OrderSheet('Поставка', supplier_title, dates, tuple(supplier), totals_label='Итого к поставке'),
         OrderSheet('Кулинария ТТ', tt_title, dates, tuple(own), totals_label='Итого ТТ', by_day=True),
     )
+    if mors:
+        drinks = tuple(OrderLine(item.sku, item.name, f'{item.packs} уп. × {item.pack_size} шт.', (item.bottles,))
+                       for item in mors)
+        sheets += (OrderSheet('Морсы', supplier_title, (dates[0],), drinks, totals_label='Итого бутылок',
+                              category_heading='Упаковки', quantity_heading='Бутылок\nк заказу'),)
     return OrderDownload(f'culinary-order-{dates[0].isoformat()}.xlsx', build_order_workbook(sheets))
 
 

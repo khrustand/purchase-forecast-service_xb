@@ -67,8 +67,68 @@ class OrderNavigationTests(TestCase):
         for view in ('production', 'analytics'):
             self.assertNotIn('<nav class="order-date-tabs"', web.render_dashboard_html(payload, view=view))
 
+    def test_trials_have_their_own_authenticated_page(self):
+        from http.client import HTTPConnection
+        from threading import Thread
+        from tests.synthetic_sales import dashboard_fixture
+        with dashboard_fixture(web):
+            payload = web.build_dashboard_payload(now=datetime(2026, 11, 18, 12))
+        payload['culinary_strategy']['test_review'] = {
+            'current': {'rows': [], 'sales_end': None, 'waste_end': None},
+            'rotation': [], 'changes': [],
+        }
+        for view in ('orders', 'analytics'):
+            page = web.render_dashboard_html(payload, view=view)
+            self.assertIn('href="/trials?', page)
+            self.assertNotIn('id="trials"', page)
+        self.assertNotIn('href="/trials?', web.render_dashboard_html(payload, view='production'))
+        server = web.DashboardServer(('127.0.0.1', 0), web.DashboardHandler)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.shutdown)
+        conn = HTTPConnection('127.0.0.1', server.server_port, timeout=5)
+        self.addCleanup(conn.close)
+        with patch.object(web, '_payload_from_query', return_value=payload), patch.object(
+                web.DashboardHandler, '_authorize', return_value=True) as auth:
+            conn.request('GET', '/trials')
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            page = response.read().decode()
+            auth.assert_called_once()
+        self.assertIn('class="active" href="/trials?', page)
+        self.assertIn('id="trials"', page)
+        self.assertIn('id="rotation"', page)
+        self.assertNotIn('Как учитывается погода', page)
+        self.assertNotIn('Ближайший заказ</span>', page)
+        self.assertFalse(DateTabParser(page).links)
+
     def test_selected_tab_uses_the_existing_query_parameters(self):
         with patch.object(web, 'build_dashboard_payload') as build:
             web._payload_from_query('start=2026-12-02&days=14&service=90&reserve_cost=0')
         self.assertEqual(build.call_args.kwargs, {'start_day': date(2026, 12, 2), 'horizon_days': 14,
-                                                 'service_level': .9, 'profit_tolerance': 0})
+                                                     'service_level': .9, 'profit_tolerance': 0,
+                                                     'manage_assortment': True})
+
+    def test_workspace_routes_follow_the_new_navigation(self):
+        from unittest.mock import Mock
+
+        handler = object.__new__(web.DashboardHandler)
+        handler._authorize = lambda: True
+        handler._send_html = Mock()
+        routes = {'/': 'home', '/culinary': 'orders', '/?start=2026-12-02': 'orders',
+                  '/culinary/analytics': 'analytics', '/overview': 'overview', '/overview/plan': 'position',
+                  '/pastry': 'pastry', '/snacks': 'snacks', '/confectionery': 'confectionery'}
+        for path, view in routes.items():
+            with self.subTest(path=path), patch.object(web, '_payload_from_query', return_value={}), \
+                    patch.object(web, 'build_monthly_overview', return_value={}), \
+                    patch.object(web, 'build_position_workspace', return_value={}):
+                handler.path = path
+                handler._handle_get()
+                page = handler._send_html.call_args.args[0]
+                self.assertIn(f'<h1>{web.TITLES[view]}</h1>', page)
+                self.assertIn('href="/menu">Меню', page)
+                self.assertIn('>Кулинария ТТ</a>', page)
+                if view in ('pastry', 'snacks', 'confectionery'):
+                    self.assertIn('Расчёт заказов для этого направления ещё не подключён', page)

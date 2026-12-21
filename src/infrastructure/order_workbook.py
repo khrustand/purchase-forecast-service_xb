@@ -34,6 +34,8 @@ class OrderSheet:
     lines: tuple[OrderLine, ...]
     totals_label: str
     by_day: bool = False
+    category_heading: str = 'Категория'
+    quantity_heading: str = 'Порций\nк заказу'
 
     @property
     def columns(self) -> int:
@@ -114,8 +116,8 @@ def _sheet_xml(sheet: OrderSheet) -> bytes:
     for number in range(1, sheet.columns + 1):
         _cell(row, f'{_column(number)}1', sheet.title if number == 1 else '', 1)
     row = ET.SubElement(data, 'row', {'r': '2', 'ht': '28', 'customHeight': '1'})
-    headers = ['Артикул', 'Название', 'Категория']
-    headers.extend([*sheet.dates, 'Итого, порц.'] if sheet.by_day else ['Порций\nк заказу'])
+    headers = ['Артикул', 'Название', sheet.category_heading]
+    headers.extend([*sheet.dates, 'Итого, порц.'] if sheet.by_day else [sheet.quantity_heading])
     for number, value in enumerate(headers, 1):
         ref = f'{_column(number)}2'
         if isinstance(value, date):

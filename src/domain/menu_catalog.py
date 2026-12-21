@@ -30,6 +30,7 @@ class MenuCatalogItem:
     last_order_quantity: int
     enabled: bool = True
     own_production: bool = False
+    added_to_menu: bool = False
 
 
 @dataclass(frozen=True)
@@ -90,8 +91,12 @@ def build_menu_catalog(order_dir: Path) -> list[MenuCatalogItem]:
         except (ValueError, OSError, KeyError):
             continue
     if snapshots:
-        _, rows = max(snapshots, key=lambda entry: entry[0].stat().st_mtime_ns)
-        return sorted(extract_order_menu_items(rows, include_unordered=True), key=lambda item: (item.group, item.name))
+        snapshots.sort(key=lambda entry: entry[0].stat().st_mtime_ns)
+        items = extract_order_menu_items(snapshots[-1][1], include_unordered=True)
+        if len(snapshots) > 1:
+            previous = {item.sku for item in extract_order_menu_items(snapshots[-2][1], include_unordered=True)}
+            items = [replace(item, added_to_menu=item.sku not in previous) for item in items]
+        return sorted(items, key=lambda item: (item.group, item.name))
     for path in paths:
         try:
             rows = read_culinary_order_sheet(path)

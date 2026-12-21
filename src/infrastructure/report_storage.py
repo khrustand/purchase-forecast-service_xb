@@ -110,6 +110,9 @@ class MonthlyReportStorage:
         report = next((item for item in self.list() if item.id == report_id), None)
         if report is None:
             return None
+        return self.resolve_record(report)
+
+    def resolve_record(self, report: MonthlyReport) -> tuple[MonthlyReport, Path] | None:
         path = (self.root / report.stored_name).resolve()
         if path.parent != self.root.resolve() or not path.is_file():
             return None
@@ -117,10 +120,8 @@ class MonthlyReportStorage:
 
     def paths(self, report_type: str) -> list[Path]:
         paths = []
-        for item in self.list():
-            if item.report_type != report_type:
-                continue
-            resolved = self.resolve(item.id)
+        for item in preferred_reports(self.list(), report_type):
+            resolved = self.resolve_record(item)
             if resolved is not None:
                 paths.append(resolved[1])
         return paths
@@ -247,7 +248,7 @@ class SupabaseReportStorage:
 
     def resolve_record(self, report: MonthlyReport) -> tuple[MonthlyReport, Path] | None:
         if report.storage_path == 'local-supplement' and self.supplements:
-            return self.supplements.resolve(report.id)
+            return self.supplements.resolve_record(report)
         path = self.cache_root / report.stored_name
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists() or path.stat().st_size != report.size:
@@ -261,9 +262,7 @@ class SupabaseReportStorage:
 
     def paths(self, report_type: str) -> list[Path]:
         paths = []
-        for item in self.list():
-            if item.report_type != report_type:
-                continue
+        for item in preferred_reports(self.list(), report_type):
             self.unavailable_reports.pop(item.id, None)
             try:
                 resolved = self.resolve_record(item)
@@ -452,6 +451,16 @@ def validate_report_content(report_type: str, original_name: str, content: bytes
         raise ReportValidationError("Поддерживаются только файлы XLSX.")
     if not content.startswith(b"PK"):
         raise ReportValidationError("Файл не является корректной книгой XLSX.")
+
+
+def preferred_reports(reports: list[MonthlyReport], kind: str) -> list[MonthlyReport]:
+    # Excel, добавленные пользователем, имеют приоритет при пересечении с iiko.
+    matching = [r for r in reports if r.report_type == kind]
+    original = [r for r in matching if not r.original_name.startswith('iiko-')]
+    api = [r for r in matching if r.original_name.startswith('iiko-')]
+    if kind == 'sales':
+        api = [r for r in api if not any(o.period_start <= r.period_start <= o.period_end for o in original)]
+    return original + api
 
 
 def detect_period(path: Path, report_type: str) -> tuple[date, date]:

@@ -87,6 +87,8 @@ def create_app_server(port: int) -> ThreadingHTTPServer:
 
 
 def run_app_server(server: ThreadingHTTPServer) -> None:
+    from src.app.web_server import IIKO_SYNC
+    IIKO_SYNC.start_daily()
     server.serve_forever()
 
 
@@ -114,6 +116,9 @@ def main() -> int:
     log_dir.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(filename=log_dir / 'app.log', encoding='utf-8', level=logging.ERROR)
     load_runtime_env(runtime_base_dir())
+    if sys.argv[1:] == ['--sync-iiko']:
+        from src.app.web_server import IIKO_SYNC
+        return IIKO_SYNC.run_once()
     port = os.environ.setdefault("APP_PORT", "8000")
     path = "" if has_database_config() else "/setup"
     server = create_app_server(int(port))

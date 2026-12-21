@@ -105,9 +105,11 @@ class ProductionPageTests(TestCase):
         render.assert_called_once_with(payload, view='production')
         with patch.object(web, 'DEFAULT_PREVIOUS_ORDERS_DIR', Path('__missing__')):
             html = web.render_dashboard_html(web.build_dashboard_payload(start_day=date(2026, 8, 4)), view='production')
-        nav = html.split('<nav>')[1].split('</nav>')[0]
-        self.assertLess(nav.index('Заказы'), nav.index('Кулинария ТТ'))
-        self.assertLess(nav.index('Кулинария ТТ'), nav.index('Аналитика'))
+        nav = html.split('<nav class="app-nav"')[1].split('</nav>')[0]
+        self.assertLess(nav.index('>Кулинария</a>'), nav.index('>Кулинария ТТ</a>'))
+        self.assertIn('aria-current="page">Кулинария ТТ</a>', nav)
+        self.assertIn('>Общая аналитика</a>', nav)
+        self.assertNotIn('class="section-nav"', html)
 
     def test_old_live_forecast_is_removed_when_provider_is_unavailable(self):
         day = date(2026, 11, 14)

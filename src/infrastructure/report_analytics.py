@@ -3,12 +3,12 @@
 import re
 from collections import defaultdict
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from scripts.analyze_culinary_strategy import read_xlsx, normalize_name, daily_sales_period
 from src.domain.culinary import is_culinary_category
-from src.infrastructure.report_formats import decimal_value, waste_lines, receipt_days, text_date
+from src.infrastructure.report_formats import WasteLine, decimal_value, waste_lines, receipt_days, text_date
 from src.domain.loss_budget import loss_group, GROUPS, allocate_loss_budget
 
 
@@ -17,6 +17,9 @@ def product_key(name: str) -> str:
     for old,new in [('картоф.', 'карт.'), ('сливочным', 'слив.'), ('кисло сладком', 'кисло-сладком')]:
         key = key.replace(old, new)
     key = key.replace('запеченным', 'запеч.')
+    key = re.sub(r'^блины (?:с )?(?:ветчина\s*/\s*сыр|ветчиной и сыром)(?=\s+\d|$)', 'блины ветчина/сыр', key)
+    if key == 'суп гороховый с беконом 0,300':
+        return 'суп гороховый с беконом 0,3'
     return re.sub(r'(\d)г$', r'\1', key)
 
 
@@ -51,32 +54,72 @@ def read_detailed_waste(paths: list[Path]):
     return result
 
 
+def sunday_stock_evidence(sales_days: set[date], lines: list[WasteLine]) -> dict[str, set[date]]:
+    days = defaultdict(set)
+    for line in lines:
+        if (line.day in sales_days and line.day.weekday() == 6 and line.quantity > 0
+                and line.unit.strip() in ('порц', 'шт') and 'ретрит' in line.account.casefold() and not line.staff):
+            days[product_key(line.name)].add(line.day)
+    return dict(days)
+
+
 def dish_economics(sales_paths: list[Path], waste_paths: list[Path], start: date, end: date) -> dict:
     items = {}
     sale_dates = set()
+    unit_amounts = {}
     for path in sales_paths:
         rows = read_xlsx(path)
         period = daily_sales_period(rows)
-        if not period or not start <= period[0] <= end:
+        if not period or period[0] > end:
             continue
-        sale_dates.add(period[0])
+        day = period[0]
+        month = day.strftime('%Y-%m')
+        in_period = day >= start
+        if in_period:
+            sale_dates.add(day)
         for row in rows[4:]:
             if len(row) < 9 or not row[0] or not row[1] or not is_culinary_category(str(row[0])):
                 continue
             key = product_key(str(row[1]))
+            try:
+                sold, revenue, profit = (decimal_value(row[column]) for column in (4, 6, 8))
+            except InvalidOperation:
+                continue
+            if not all(amount.is_finite() for amount in (sold, revenue, profit)):
+                continue
+            if sold > 0 and revenue > 0:
+                amounts = unit_amounts.setdefault((month, key), dict(
+                    sold=Decimal(0), revenue=Decimal(0), cost_sold=Decimal(0), cost=Decimal(0)))
+                amounts['sold'] += sold
+                amounts['revenue'] += revenue
+                # Пустая валовая прибыль не подтверждает себестоимость.
+                if str(row[8] if row[8] is not None else '').strip() and revenue > profit:
+                    amounts['cost_sold'] += sold
+                    amounts['cost'] += revenue - profit
+            if not in_period:
+                continue
             item = items.setdefault(key, {'name': str(row[1]), 'sold': Decimal(0), 'revenue': Decimal(0),
                 'gross_profit': Decimal(0), 'waste_quantity': Decimal(0), 'waste_cost': Decimal(0),
                 'staff_quantity': Decimal(0), 'staff_cost': Decimal(0), 'quantity_known': False,
                 'category': str(row[0]), 'sale_dates': set()})
-            item['sale_dates'].add(period[0])
-            for field,column in [('sold',4),('revenue',6),('gross_profit',8)]:
-                item[field] += decimal_value(row[column])
+            item['sale_dates'].add(day)
+            item['sold'] += sold
+            item['revenue'] += revenue
+            item['gross_profit'] += profit
+    order_units = {}
+    for (month, key), amounts in sorted(unit_amounts.items(), reverse=True):
+        unit = order_units.setdefault(key, {'price': None, 'price_month': None, 'cost': None, 'cost_month': None})
+        if unit['price'] is None:
+            unit.update(price=float(amounts['revenue'] / amounts['sold']), price_month=month)
+        if unit['cost'] is None and amounts['cost_sold']:
+            unit.update(cost=float(amounts['cost'] / amounts['cost_sold']), cost_month=month)
     lines = [line for line in read_detailed_waste(waste_paths) if start <= line.day <= end]
     for line in lines:
         key = product_key(line.name)
         if key not in items and not any(tag in line.account.casefold() for tag in ('ретрит', 'кулинар')):
             continue
-        if any(tag in line.account.casefold() for tag in ('снэк', 'сэндвич', 'сандвич')):
+        if not line.staff and (loss_group(line.account) not in (None, 'culinary')
+                               or (line.category is not None and loss_group(line.category) != 'culinary')):
             continue
         item = items.setdefault(key, {'name': line.name, 'sold': Decimal(0), 'revenue': Decimal(0),
             'gross_profit': Decimal(0), 'waste_quantity': Decimal(0), 'waste_cost': Decimal(0),
@@ -100,6 +143,7 @@ def dish_economics(sales_paths: list[Path], waste_paths: list[Path], start: date
     return {'start': start.isoformat(), 'end': end.isoformat(),
             'sales_days': len(sale_dates), 'detailed_waste_days': len({r.day for r in lines}),
             'rows': sorted(items.values(), key=lambda item: item['name']),
+            'order_units': order_units,
             'notice': 'Прибыль после известных списаний; неполные акты не означают нулевые потери. Общая цель 2% относится к кулинарии, снекам, выпечке, кондитерке и хлебу совместно. Питание исключено из KPI.'}
 
 
@@ -128,32 +172,48 @@ def monthly_loss_kpi(economics: dict, receipts: dict, groups: dict | None = None
     return result
 
 
-def loss_group_totals(sales_paths: list[Path], waste_paths: list[Path], start: date, end: date) -> dict:
-    totals = {g: {'revenue': Decimal(0), 'waste_cost': Decimal(0), 'days': set()} for g in GROUPS}
+def daily_group_metrics(sales_paths: list[Path], waste_paths: list[Path], start: date, end: date):
+    revenues = {}
+    losses = defaultdict(lambda: defaultdict(Decimal))
+    waste_days = set()
     products = {}
     for path in sales_paths:
         rows = read_xlsx(path)
         period = daily_sales_period(rows)
         if not period or not start <= period[0] <= end:
             continue
+        day = period[0]
+        if day in revenues:
+            continue
+        revenues[day] = dict.fromkeys(GROUPS, Decimal(0))
         for row in rows[4:]:
             if len(row) < 9 or not row[0] or not row[1]:
                 continue
             group = loss_group(str(row[0]))
             products[product_key(str(row[1]))] = group
             if group:
-                totals[group]['revenue'] += decimal_value(row[6])
-    detailed = read_detailed_waste(waste_paths)
-    documents = {(line.day, line.document) for line in detailed}
-    for line in detailed:
-        if line.staff or not start <= line.day <= end:
-            continue
-        group = products.get(product_key(line.name)) or loss_group(line.account)
-        if group:
-            totals[group]['waste_cost'] += line.cost
-            totals[group]['days'].add(line.day)
+                revenues[day][group] += decimal_value(row[6])
+    documents = set()
+    summaries = []
     for path in waste_paths:
         rows = read_xlsx(path)
+        lines = waste_lines(rows)
+        if lines:
+            identity = (lines[0].day, lines[0].document)
+            if identity in documents or not start <= identity[0] <= end:
+                continue
+            documents.add(identity)
+            waste_days.add(identity[0])
+            for line in lines:
+                if line.staff:
+                    continue
+                group = loss_group(line.account)
+                if group is None:
+                    group = loss_group(line.category) if line.category is not None else products.get(product_key(line.name))
+                losses[line.day][group or 'unassigned'] += line.cost
+        else:
+            summaries.append(rows)
+    for rows in summaries:
         header = next((i for i, row in enumerate(rows[:10])
                        if {'Дата', '№  документа', 'Сумма, р.', 'Счет списания', 'Проведен'} <= set(row)), None)
         if header is None:
@@ -168,14 +228,21 @@ def loss_group_totals(sales_paths: list[Path], waste_paths: list[Path], start: d
             account = str(row[account_col] or '').casefold()
             group = loss_group(account)
             identity = (day, str(row[doc_col] or ''))
-            if (not day or not start <= day <= end or not identity[1] or identity in documents
-                    or not group or any(tag in account for tag in ('сотрудник', 'персонал'))):
+            if not day or not start <= day <= end or not identity[1] or identity in documents:
                 continue
-            totals[group]['waste_cost'] += decimal_value(row[cost_col])
-            totals[group]['days'].add(day)
             documents.add(identity)
-    return {g: {'revenue': float(row['revenue']), 'waste_cost': float(row['waste_cost']),
-                'waste_days': len(row['days'])} for g,row in totals.items()}
+            waste_days.add(day)
+            if ('сотрудник' in account or 'персонал' in account) and 'по вине' not in account:
+                continue
+            losses[day][group or 'unassigned'] += decimal_value(row[cost_col])
+    return revenues, dict(losses), waste_days
+
+
+def loss_group_totals(sales_paths: list[Path], waste_paths: list[Path], start: date, end: date) -> dict:
+    revenues, losses, _ = daily_group_metrics(sales_paths, waste_paths, start, end)
+    return {g: {'revenue': float(sum(row.get(g, 0) for row in revenues.values())),
+                'waste_cost': float(sum(row.get(g, 0) for row in losses.values())),
+                'waste_days': sum(g in row for row in losses.values())} for g in GROUPS}
 
 
 def traffic_history(receipts: dict, as_of: date) -> dict:

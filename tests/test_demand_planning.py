@@ -76,11 +76,24 @@ class DemandPlanningTests(TestCase):
         self.assertEqual(plan['quantity'], 8)
         self.assertEqual(sum(d['quantity'] for d in plan['daily']), 8)
 
-    def test_trial_does_not_claim_estimated_risk_or_profit(self):
+    def test_trial_without_sales_does_not_claim_estimated_risk_or_profit(self):
         plan = plan_demand({}, [self.target], self.target, [0], [1], trial_quantity=3)
         self.assertEqual(plan['quantity'], 3)
         self.assertIsNone(plan['stockout_probability'])
         self.assertIsNone(plan['expected_profit'])
+
+    def test_trial_with_sales_gets_a_margin_at_the_fixed_quantity(self):
+        days = [self.target, self.target + timedelta(days=1)]
+        history = {day - timedelta(weeks=week): 2 for day in days for week in range(1, 4)}
+        plan = plan_demand(history, days, self.target, [0, 0], [1, 1], 100, 40, trial_quantity=3)
+        self.assertEqual([entry['quantity'] for entry in plan['daily']], [2, 1])
+        self.assertEqual(plan['guest_quantity'], 3)
+        self.assertEqual(plan['expected_guest_sales'], 3)
+        self.assertEqual(plan['expected_profit'], 180)
+        self.assertIsNone(plan['economic_quantity'])
+        self.assertEqual(plan['alternatives'], [])
+        self.assertIsNone(plan_demand(history, days, self.target, [0, 0], [1, 1], 100,
+                                      trial_quantity=3)['expected_profit'])
 
     def test_allocation_exact_and_validation(self):
         self.assertEqual(distribute_quantity(7, [2, 1, 0]), [5, 2, 0])

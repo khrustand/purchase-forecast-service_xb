@@ -9,23 +9,36 @@ def number(value, places=1):
 
 def model_details(model: dict, expiry: bool = True) -> str:
     if not model or model.get('expected_demand') is None:
-        return '<p>Спрос не установлен; для тестовой позиции объем задан отдельно. Вероятности и прибыль не рассчитаны.</p>'
+        return '<p>Для оценки спроса и маржи плана пока недостаточно наблюдений о продажах.</p>'
+    trial = model['basis'].startswith('тестовый объем:')
+    planning_details = (
+        f'<dt>Тестовый объём</dt><dd>{model["guest_quantity"]} порц. гостям. Прогноз по продажам предварительный.</dd>'
+        if trial else f'''
+    <dt>Для гостей с резервом</dt><dd>{model['guest_quantity']} порц., резерв сверх округленного среднего {model['reserve']}</dd>
+    <dt>Экономический объем при нулевой ценности остатка в конце окна</dt><dd>{model['economic_quantity'] if model['economic_quantity'] is not None else 'нет подтвержденной себестоимости'} порц. гостям</dd>
+    <dt>Цена защиты спроса против экономического объема</dt><dd>{number(model['availability_cost'], 2)} ₽ ожидаемой прибыли</dd>
+    <dt>Ориентир наличия достигнут в модели</dt><dd>{'да' if model.get('service_target_met') else 'нет: резерв ограничен ценой потерь'}</dd>'''
+    )
     remaining = 'Остаток с риском истечения срока' if expiry else 'Остаток к следующей поставке; это еще не списание'
     scenarios = ''.join(f"<tr><td>Спрос +{row['demand_uplift_percent']}%</td><td>{number(row['expected_remaining'])}</td>"
                         f"<td>{number(row['expected_shortage'])}</td><td>{number(100 * row['stockout_probability'])}%</td></tr>"
                         for row in model['sensitivity'])
+    evidence = model.get('closing_evidence')
+    closing = (f'<dt>Вечерние продажи</dt><dd>Уточнение по {len(evidence)} сопоставимым дням. '
+               f'Вклад в объём по модели {model["closing_plan_delta"]:+d} порц. '
+               f'Даты, когда продажи закончились до 18:00 · {", ".join(evidence)}.</dd>' if evidence else '')
+    calendar_rows = [f'{row["date"]} · {escape(row["calendar_label"])} ×{row["calendar_factor"]:g}'
+                     for row in model.get('calendar', []) if row['calendar_label']]
+    calendar = f'<dt>Календарь СПб</dt><dd>{"<br>".join(calendar_rows)}</dd>' if calendar_rows else ''
     return f'''<section><h3>Спрос и резерв по модели</h3><dl>
     <dt>Средний гостевой спрос</dt><dd>{number(model['expected_demand'])} порц.</dd>
-    <dt>Для гостей с резервом</dt><dd>{model['guest_quantity']} порц., резерв сверх округленного среднего {model['reserve']}</dd>
-    <dt>Экономический объем при нулевой ценности остатка в конце окна</dt><dd>{model['economic_quantity'] if model['economic_quantity'] is not None else 'нет подтвержденной себестоимости'} порц. гостям</dd>
-    <dt>Цена защиты спроса против экономического объема</dt><dd>{number(model['availability_cost'], 2)} ₽ ожидаемой прибыли</dd>
-    <dt>Ориентир наличия достигнут в модели</dt><dd>{'да' if model.get('service_target_met') else 'нет: резерв ограничен ценой потерь'}</dd>
+    {planning_details}
     <dt>{remaining}</dt><dd>{number(model['expected_remaining'])} порц.</dd>
     <dt>Неудовлетворенный спрос</dt><dd>{number(model['expected_shortage'])} порц.; риск за весь период {number(model['stockout_probability'] * 100)}%</dd>
     <dt>Стоимость остатка под риском</dt><dd>{number(model['expected_remaining_cost'], 2)} ₽</dd>
     <dt>Упущенный вклад в прибыль при нехватке</dt><dd>{number(model['expected_lost_margin'], 2)} ₽</dd>
     <dt>Модельный результат после себестоимости всего выпуска и питания</dt><dd>{number(model['expected_profit'], 2)} ₽, без аренды и зарплаты</dd>
-    <dt>История</dt><dd>{model['history_points']} наблюдений; {escape(model['basis'])}</dd></dl>
+    <dt>История</dt><dd>{model['history_points']} наблюдений; {escape(model['basis'])}</dd>{closing}{calendar}</dl>
     <p>Проверка потенциального спроса при неизменном плане; прибавки ниже — предположения, не установленный факт.</p>
     <table><thead><tr><th>Предположение</th><th>Остаток</th><th>Недопродано</th><th>Риск нехватки</th></tr></thead><tbody>{scenarios}</tbody></table></section>'''
 
@@ -71,7 +84,7 @@ def render_demand_method(strategy: dict, view: str) -> str:
     Тесты без истории остаются по 3 порции. Питание добавляется один раз.</p>
     <p>До 8 недавних сопоставимых окон, последние наблюдения имеют больший вес. Чеки и погода применяются один раз.
     Нулевой риск в этой небольшой выборке не гарантирует отсутствия нехватки в будущем.
-    Продажи ограничены наличием: времени окончания блюд в источниках нет, поэтому скрытый спрос не восстановлен.
+    Почасовые продажи уточняют спрос на поставляемые блюда. Ранний последний чек служит сигналом при повторении и наличии вечерних покупок в сопоставимые дни.
     Отсутствующие дни не считаются нулевыми. Часы утреннего спроса и переход гостей между блюдами пока не оценены.</p>
     <p>Ближайший период {period['start']}—{period['end']}, поставка и ТТ вместе. Прогноз риска есть для {len(known)} из {len(models)} расчетов,
     себестоимость для {len(priced)}. Суммы в рублях ниже относятся только к позициям с известной себестоимостью.</p>
